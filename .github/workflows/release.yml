@@ -2,10 +2,9 @@ name: Release
 
 # 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
 #   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     Windows / macOS 并行构建，附件传到草稿
+#   构建     推 tag 时构建 Windows；macOS 可通过 workflow_dispatch 手动构建
 #   收尾     生成 SHA256SUMS.txt 与自动更新用的 latest.json，附件齐了才公开发布
-# 草稿期间用户看不到这一版，某个平台失败也不会让「检查更新」读到缺附件的 Latest。
-# 补跑某个平台用 workflow_dispatch。
+# Windows 附件和更新元数据齐备后自动公开发布；macOS 补跑用 workflow_dispatch。
 #
 # 签名：更新包用 TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)；macOS 正式签名 + 公证用下面这些 Secret
 # （与 CodexPlusPlus 同名同值），缺任何一个就失败，不发未签名的包：
@@ -169,7 +168,7 @@ jobs:
   macos:
     name: macOS (universal)
     needs: prepare
-    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    if: github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')
     runs-on: macos-latest
     steps:
       - name: Checkout release tag
@@ -322,7 +321,7 @@ jobs:
           const version = tag.replace(/^v/i, "");
           const windows = `ClaudeMom_${version}_x64-setup.exe`;
           const mac = "ClaudeMom_universal.app.tar.gz";
-          const required = [windows, `${windows}.sig`, `ClaudeMom_${version}_universal.dmg`, mac, `${mac}.sig`];
+          const required = [windows, `${windows}.sig`];
           for (const name of required) {
             const file = path.join("assets", name);
             if (!fs.existsSync(file) || fs.statSync(file).size === 0) throw new Error("发布附件缺失或为空：" + name);
@@ -331,20 +330,25 @@ jobs:
           // 草稿的地址是临时 untagged 链接，静态元数据必须用正式 tag 的下载地址。
           const url = (name) => `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(name)}`;
           const win = { signature: signature(windows), url: url(windows) };
-          const darwin = { signature: signature(mac), url: url(mac) };
+          const macAssets = [`ClaudeMom_${version}_universal.dmg`, mac, `${mac}.sig`];
+          const hasMac = macAssets.every((name) => fs.existsSync(path.join("assets", name)) && fs.statSync(path.join("assets", name)).size > 0);
+          const darwin = hasMac ? { signature: signature(mac), url: url(mac) } : null;
           // Tauri updater 格式；平台键与 tauri-action 之前生成的保持一致。
+          const platforms = {
+            "windows-x86_64": win,
+            "windows-x86_64-nsis": win,
+          };
+          if (darwin) {
+            platforms["darwin-aarch64"] = darwin;
+            platforms["darwin-x86_64"] = darwin;
+            platforms["darwin-aarch64-app"] = darwin;
+            platforms["darwin-x86_64-app"] = darwin;
+          }
           const payload = {
             version,
             notes: release.body || "",
             pub_date: new Date().toISOString(),
-            platforms: {
-              "windows-x86_64": win,
-              "windows-x86_64-nsis": win,
-              "darwin-aarch64": darwin,
-              "darwin-x86_64": darwin,
-              "darwin-aarch64-app": darwin,
-              "darwin-x86_64-app": darwin,
-            },
+            platforms,
           };
           fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
           NODE
@@ -355,8 +359,8 @@ jobs:
         run: gh release upload "$RELEASE_TAG" latest.json --clobber --repo "$REPO"
 
       - name: Publish Release
-        # 推 tag 的发版自动发布；补跑只在勾了 publish 时发布。两个平台都得在这一轮成功。
-        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows.result == 'success' && needs.macos.result == 'success'
+        # 推 tag 时 Windows 附件齐备即可发布；手动补跑须勾选 publish 且本轮构建 Windows 成功。
+        if: needs.prepare.outputs.is_draft == 'true' && (github.event_name == 'push' || inputs.publish) && needs.windows.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
         shell: bash
         run: |
           set -euo pipefail

@@ -72,6 +72,7 @@ pub fn run() {
             commands::claude_local_extension_market,
             commands::claude_local_extension_install,
             commands::claude_local_extension_open_page,
+            commands::claude_mom_updates_configured,
             commands::claude_mom_load,
             commands::claude_mom_save_profile,
             commands::claude_mom_delete_profile,
@@ -119,8 +120,8 @@ fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, TRAY_SHOW, "显示 ClaudeMom", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, TRAY_QUIT, "退出（同时停止本地服务）", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, TRAY_SHOW, "Показать ClaudeMom", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, TRAY_QUIT, "Выйти и остановить локальный сервис", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     let mut builder = TrayIconBuilder::with_id("claude_mom_tray")
         .menu(&menu)

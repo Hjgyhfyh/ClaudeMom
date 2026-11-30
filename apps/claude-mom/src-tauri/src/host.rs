@@ -33,13 +33,13 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 fn read_settings_map() -> Result<Map<String, Value>> {
     match std::fs::read(settings_path()) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes)
-            .with_context(|| format!("设置文件损坏：{}", settings_path().display()))?
+            .with_context(|| format!("Повреждён файл настроек: {}", settings_path().display()))?
         {
             Value::Object(map) => Ok(map),
-            _ => bail!("设置文件格式不对：{}", settings_path().display()),
+            _ => bail!("Некорректный формат файла настроек: {}", settings_path().display()),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(error) => Err(error).with_context(|| format!("读取设置失败：{}", settings_path().display())),
+        Err(error) => Err(error).with_context(|| format!("Не удалось прочитать настройки: {}", settings_path().display())),
     }
 }
 
@@ -54,19 +54,23 @@ impl ClaudeMomHost {
         let book = crate::upstreams::load_book(&crate::upstreams::default_book_path())?;
         let profile = book
             .active()
-            .context("还没有上游：先添加一组 Base URL 和 Key，或从 cc-switch / Magpie / Codex++ 导入")?;
+            .context("Добавьте базовый URL и ключ провайдера или импортируйте их из cc-switch, Magpie или Codex++")?;
         let upstream = profile.to_upstream();
         if upstream.root.is_empty() {
-            bail!("当前上游「{}」没有填 Base URL", profile.name);
+            bail!("У провайдера «{}» отсутствует базовый URL", profile.name);
         }
         if upstream.default_model.is_empty() {
-            bail!("当前上游「{}」还没选默认模型", profile.name);
+            bail!("У провайдера «{}» не выбрана модель по умолчанию", profile.name);
         }
         Ok(upstream)
     }
 }
 
 impl Host for ClaudeMomHost {
+    fn interface_locale(&self) -> &str {
+        "ru"
+    }
+
     fn state_dir(&self) -> PathBuf {
         state_dir()
     }
@@ -126,10 +130,10 @@ impl Host for ClaudeMomHost {
         let availability: claude_local::dictation::server::Availability = Arc::new(|| {
             let config = ClaudeMomHost.load_config().map_err(|error| EngineError::new(500, format!("{error:#}")))?;
             if !config.voice_input {
-                return Err(EngineError::new(403, "原生听写未开启"));
+                return Err(EngineError::new(403, "Голосовой ввод выключен"));
             }
             if !claude_local::dictation::model_ready() {
-                return Err(EngineError::new(503, "本地 SenseVoice 模型未就绪"));
+                return Err(EngineError::new(503, "Локальная модель SenseVoice не готова"));
             }
             Ok(())
         });

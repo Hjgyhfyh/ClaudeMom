@@ -138,7 +138,13 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri -- build
+          CLAUDEMOM_UPDATER_PUBLIC_KEY: ${{ vars.CLAUDEMOM_UPDATER_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          updater_config="$RUNNER_TEMP/claudemom-updater.json"
+          node ../../scripts/release-updater-config.mjs > "$updater_config"
+          npm run tauri -- build --config "$updater_config"
 
       - name: 收集附件
         shell: bash
@@ -232,7 +238,13 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri -- build --target universal-apple-darwin
+          CLAUDEMOM_UPDATER_PUBLIC_KEY: ${{ vars.CLAUDEMOM_UPDATER_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          updater_config="$RUNNER_TEMP/claudemom-updater.json"
+          node ../../scripts/release-updater-config.mjs > "$updater_config"
+          npm run tauri -- build --config "$updater_config" --target universal-apple-darwin
 
       - name: 校验签名与公证
         shell: bash

@@ -124,6 +124,14 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/scripts/patch-dictation-drain.mjs"),
     ),
     (
+        "i18n/ru.json",
+        include_bytes!("../runtime/i18n/ru.json"),
+    ),
+    (
+        "catalogs/ru.overrides.json",
+        include_bytes!("../assets/localization/catalogs/ru.overrides.json"),
+    ),
+    (
         "catalogs/zh-Hans.json",
         include_bytes!("../assets/localization/catalogs/zh-Hans.json"),
     ),
@@ -1689,6 +1697,7 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     if !platform_supported() {
         return Ok(None);
     }
+    let _operation = OPERATION.lock().unwrap_or_else(|error| error.into_inner());
     let config = host().load_config()?;
     let root = root_dir();
     let Some(port) = resume_port(
@@ -1704,7 +1713,11 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     install_assets(&root)?;
     let upstream = host().prepare_upstream(&config)?;
     sync_model_compact_windows(&root, &config, &upstream);
-    start_backend(&root, &node, &config, &upstream, Some(port)).map(Some)
+    let port = start_backend(&root, &node, &config, &upstream, Some(port))?;
+    if config.cowork {
+        apply_egress_proxy_config(&profile_sets(), port)?;
+    }
+    Ok(Some(port))
 }
 
 /// `ready.json` 里记的端口：代理进程已经没了也还能用来认出「还挂着旧代理的 Claude」。
@@ -2050,6 +2063,7 @@ fn start_backend(
         .env("CLAUDE_LOCAL_READY_FILE", &ready_file)
         .env("CLAUDE_LOCAL_INSTANCE_ID", &instance)
         .env("CLAUDE_LOCAL_LOCALIZATION", flag(config.localization))
+        .env("CLAUDE_LOCAL_LOCALE", host().interface_locale())
         .env("CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR", root.join(crate::extensions::BUILTIN_DIR))
         .env("CLAUDE_LOCAL_EXTENSIONS_DIR", root.join("extensions"))
         .env("CLAUDE_LOCAL_EXTENSIONS_STATE", root.join("extensions.json"))
@@ -2127,13 +2141,21 @@ fn flag(enabled: bool) -> &'static str {
     if enabled { "1" } else { "0" }
 }
 
-fn local_launch_args(_root: &Path, port: u16, localization: bool) -> Vec<String> {
+fn desktop_locale(locale: &str) -> &str {
+    match locale {
+        "zh-Hans" => "zh-CN",
+        "ru" => "ru-RU",
+        _ => locale,
+    }
+}
+
+fn local_launch_args(_root: &Path, port: u16, locale: Option<&str>) -> Vec<String> {
     let mut args = vec![
         format!("--proxy-server=http://127.0.0.1:{port}"),
         "--disable-http-cache".into(),
     ];
-    if localization {
-        args.push("--lang=zh-CN".into());
+    if let Some(locale) = locale {
+        args.push(format!("--lang={}", desktop_locale(locale)));
     }
     args
 }
@@ -2341,7 +2363,7 @@ fn launch_original(
             write_gateway_library(&sets, &gateway_config_entry(port, upstream))?;
             command.arg(gateway_flag(port));
             if localization {
-                command.arg("--lang=zh-CN");
+                command.arg(format!("--lang={}", desktop_locale(host().interface_locale())));
             }
             for (name, value) in &upstream.extra_env {
                 command.env(name, value);
@@ -2360,7 +2382,7 @@ fn launch_original(
         }
         apply_code_dir(&mut command, root, share_home, &home_dir().join(".claude"))?;
         command
-            .args(local_launch_args(root, port, localization))
+            .args(local_launch_args(root, port, localization.then(|| host().interface_locale())))
             .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
             .env("ANTHROPIC_API_KEY", &upstream.token)
             .env("ANTHROPIC_AUTH_TOKEN", &upstream.token)
@@ -3103,12 +3125,14 @@ server.listen(0,'127.0.0.1',()=>{
 
     #[test]
     fn local_launch_is_isolated_without_copy_or_integrity_flags() {
-        let args = local_launch_args(Path::new("/state/claude local"), 45123, true);
+        let args = local_launch_args(Path::new("/state/claude local"), 45123, Some("zh-Hans"));
         assert!(args.contains(&"--proxy-server=http://127.0.0.1:45123".to_string()));
         // 完整功能模式直接使用真实 Claude profile，不传 --user-data-dir
         assert!(!args.iter().any(|arg| arg.starts_with("--user-data-dir")));
         assert!(args.contains(&"--lang=zh-CN".to_string()));
-        let no_localization = local_launch_args(Path::new("/state/claude local"), 45123, false);
+        assert!(local_launch_args(Path::new("/state/claude local"), 45123, Some("ru"))
+            .iter().any(|arg| arg == "--lang=ru-RU"));
+        let no_localization = local_launch_args(Path::new("/state/claude local"), 45123, None);
         assert!(!no_localization.iter().any(|arg| arg.starts_with("--lang=")));
         assert!(
             !args

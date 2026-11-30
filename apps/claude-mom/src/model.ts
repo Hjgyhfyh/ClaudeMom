@@ -113,11 +113,12 @@ export type ExtensionInfo = {
 /** 密钥项读回来的打码值；原样传回去表示不改。 */
 export const SECRET_MASK = "******";
 
-/** 取多语言文本：先中文，再英文，再随便一个。 */
+/** Prefer Russian, then English, then another available language. */
 export function localizedText(text: LocalizedText | null | undefined): string {
   if (text == null) return "";
   if (typeof text === "string") return text;
-  const pick = Object.keys(text).find((key) => /^zh/i.test(key)) ?? Object.keys(text).find((key) => /^en/i.test(key)) ?? Object.keys(text)[0];
+  const keys = Object.keys(text);
+  const pick = keys.find((key) => /^ru(?:$|[-_])/i.test(key)) ?? keys.find((key) => /^en(?:$|[-_])/i.test(key)) ?? keys[0];
   return pick ? String(text[pick]) : "";
 }
 
@@ -126,13 +127,13 @@ export function extensionRuntimeNote(item: ExtensionInfo): { tone: "ok" | "error
   if (item.format !== "codexpp" || !item.enabled || item.error) return null;
   const runtime = item.runtime;
   if (!runtime || runtime.status === "pending" || runtime.status === "loading") {
-    return { tone: "muted", text: "还没在 Claude 页面里运行过：刷新 Claude 页面后生效" };
+    return { tone: "muted", text: "Обновите страницу Claude, чтобы загрузить расширение" };
   }
   const firstLine = (text: string) => text.split("\n")[0].slice(0, 300);
-  if (runtime.status === "failed") return { tone: "error", text: `加载失败：${firstLine(runtime.error) || "脚本没有执行"}` };
-  if (runtime.error) return { tone: "error", text: `已加载，运行中出错：${firstLine(runtime.error)}` };
-  if (runtime.unsupported.length) return { tone: "muted", text: `已加载；这些接口在 Claude 里还不可用：${runtime.unsupported.join("、")}` };
-  return { tone: "ok", text: "已加载" };
+  if (runtime.status === "failed") return { tone: "error", text: `Ошибка загрузки: ${firstLine(runtime.error) || "сценарий не запустился"}` };
+  if (runtime.error) return { tone: "error", text: `Ошибка в работе расширения: ${firstLine(runtime.error)}` };
+  if (runtime.unsupported.length) return { tone: "muted", text: `Расширение загружено. В Claude пока недоступны интерфейсы: ${runtime.unsupported.join(", ")}` };
+  return { tone: "ok", text: "Загружено" };
 }
 
 /** 配置项在输入框里的文字。 */
@@ -147,16 +148,16 @@ export function parseConfigInput(field: ExtensionConfigField, text: string): { v
   switch (field.type) {
     case "number": {
       const value = Number(text);
-      if (text.trim() === "" || !Number.isFinite(value)) return { error: `「${title}」要填数字` };
-      if (field.min != null && value < field.min) return { error: `「${title}」不能小于 ${field.min}` };
-      if (field.max != null && value > field.max) return { error: `「${title}」不能大于 ${field.max}` };
+      if (text.trim() === "" || !Number.isFinite(value)) return { error: `Введите число в поле «${title}»` };
+      if (field.min != null && value < field.min) return { error: `Минимум для поля «${title}» — ${field.min}` };
+      if (field.max != null && value > field.max) return { error: `Максимум для поля «${title}» — ${field.max}` };
       return { value };
     }
     case "boolean":
       return { value: text === "true" };
     case "select": {
       const option = field.options.find((item) => String(item.value) === text);
-      return option ? { value: option.value } : { error: `「${title}」要从给出的选项里选` };
+      return option ? { value: option.value } : { error: `Выберите значение для поля «${title}» из списка` };
     }
     case "array":
     case "object":
@@ -164,11 +165,11 @@ export function parseConfigInput(field: ExtensionConfigField, text: string): { v
         const value: unknown = JSON.parse(text);
         const isArray = Array.isArray(value);
         if (field.type === "array" ? !isArray : isArray || value === null || typeof value !== "object") {
-          return { error: `「${title}」要填 JSON ${field.type === "array" ? "数组" : "对象"}` };
+          return { error: `Поле «${title}» должно содержать JSON-${field.type === "array" ? "массив" : "объект"}` };
         }
         return { value };
       } catch {
-        return { error: `「${title}」不是合法的 JSON` };
+        return { error: `Некорректный JSON в поле «${title}»` };
       }
     default:
       return { value: text };
@@ -255,16 +256,16 @@ export type ClaudeStatus = {
 };
 
 export const SOURCE_LABELS: Record<string, string> = {
-  manual: "手动",
+  manual: "Вручную",
   ccswitch: "cc-switch",
   magpie: "Magpie",
   codexpp: "Codex++",
 };
 
 export const IMPORT_SOURCES: Array<{ id: UpstreamSource; label: string; detail: string }> = [
-  { id: "ccswitch", label: "cc-switch", detail: "导入 cc-switch 里的 Claude 供应商" },
-  { id: "magpie", label: "Magpie", detail: "把 Magpie 的本机网关当上游" },
-  { id: "codexpp", label: "Codex++", detail: "把 Codex++ 的本机网关当上游" },
+  { id: "ccswitch", label: "cc-switch", detail: "Импорт провайдеров Claude из cc-switch" },
+  { id: "magpie", label: "Magpie", detail: "Использовать локальный шлюз Magpie" },
+  { id: "codexpp", label: "Codex++", detail: "Использовать локальный шлюз Codex++" },
 ];
 
 export function emptyProfile(): UpstreamProfile {
@@ -282,16 +283,16 @@ export function hostOf(url: string): string {
 /** 表单校验：返回第一条问题，没有问题返回 null。 */
 export function profileProblem(profile: UpstreamProfile): string | null {
   const base = profile.baseUrl.trim();
-  if (!base) return "填一个 Base URL";
+  if (!base) return "Укажите базовый URL";
   let parsed: URL;
   try {
     parsed = new URL(base);
   } catch {
-    return "Base URL 不是有效地址";
+    return "Некорректный базовый URL";
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "Base URL 要以 http:// 或 https:// 开头";
-  if (/\/v1\/messages\/?$/.test(parsed.pathname)) return "Base URL 只写到根地址，不要带 /v1/messages";
-  if (!profile.model.trim()) return "选一个默认模型";
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "Базовый URL должен начинаться с http:// или https://";
+  if (/\/v1(?:\/messages)?\/?$/.test(parsed.pathname)) return "Укажите базовый URL без /v1 или /v1/messages";
+  if (!profile.model.trim()) return "Выберите модель по умолчанию";
   return null;
 }
 
@@ -309,15 +310,15 @@ export type Tone = "ok" | "warn" | "off" | "busy";
 
 /** 顶部状态条：一句话 + 色调。 */
 export function claudeState(status: ClaudeStatus | null, busy: string | null): { text: string; tone: Tone } {
-  if (busy === "launch") return { text: "正在启动…", tone: "busy" };
-  if (busy === "stop") return { text: "正在停止…", tone: "busy" };
-  if (!status) return { text: "正在检测 Claude…", tone: "busy" };
-  if (!status.supported) return { text: "没有找到 Claude Desktop", tone: "warn" };
-  if (status.connected) return { text: "已连接", tone: "ok" };
-  if (status.claudeRunning && status.localProcess) return { text: "运行中", tone: "ok" };
-  if (status.claudeRunning) return { text: "Claude 已打开，但没有经 ClaudeMom 启动", tone: "warn" };
-  if (status.running) return { text: "本地服务已就绪", tone: "ok" };
-  return { text: "未启动", tone: "off" };
+  if (busy === "launch") return { text: "Запуск…", tone: "busy" };
+  if (busy === "stop") return { text: "Остановка…", tone: "busy" };
+  if (!status) return { text: "Поиск Claude…", tone: "busy" };
+  if (!status.supported) return { text: "Claude Desktop не найден", tone: "warn" };
+  if (status.connected) return { text: "Claude подключён к локальному сервису", tone: "ok" };
+  if (status.claudeRunning && status.localProcess) return { text: "Работает", tone: "ok" };
+  if (status.claudeRunning) return { text: "Claude запущен вне ClaudeMom", tone: "warn" };
+  if (status.running) return { text: "Локальный сервис готов", tone: "ok" };
+  return { text: "Остановлено", tone: "off" };
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */
@@ -325,15 +326,15 @@ export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile 
   // 没认出 Claude 时其它缺项照样列出：顶栏只说「需要先安装」，Node 这类缺项不能被它盖住（#46）。
   if (!status) return [];
   const steps: Array<{ id: "upstream" | "node" | "trust"; text: string }> = [];
-  if (!active || profileProblem(active)) steps.push({ id: "upstream", text: "先添加一组上游并选好默认模型" });
-  if (!status.nodeAvailable) steps.push({ id: "node", text: "需要 Node.js（支持 fetch 与 WebSocket 的版本）" });
+  if (!active || profileProblem(active)) steps.push({ id: "upstream", text: "Добавьте провайдера и выберите модель по умолчанию" });
+  if (!status.nodeAvailable) steps.push({ id: "node", text: "Требуется Node.js 22 или новее" });
   // 第三方模式下 Claude 不经代理，不需要信任本地证书。
-  if (!status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "首次使用需要信任本地证书" });
+  if (!status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "При первом запуске подтвердите доверие к локальному сертификату" });
   return steps;
 }
 
 export const WINDOW_PRESETS: Array<{ value: number | null; label: string }> = [
-  { value: null, label: "不声明（200k）" },
+  { value: null, label: "По умолчанию (200 тыс.)" },
   { value: 200_000, label: "200k" },
   { value: 400_000, label: "400k" },
   { value: 1_000_000, label: "1M" },

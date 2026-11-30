@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -112,7 +112,7 @@ impl UpstreamBook {
         profile.base_url = profile.base_url.trim().trim_end_matches('/').to_string();
         profile.name = profile.name.trim().to_string();
         if profile.name.is_empty() {
-            profile.name = host_of(&profile.base_url).unwrap_or_else(|| "未命名".into());
+            profile.name = host_of(&profile.base_url).unwrap_or_else(|| "Без названия".into());
         }
         if profile.source.is_empty() {
             profile.source = SOURCE_MANUAL.into();
@@ -186,9 +186,9 @@ pub fn default_book_path() -> PathBuf {
 pub fn load_book(path: &Path) -> Result<UpstreamBook> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("上游配置文件损坏：{}", path.display())),
+            .with_context(|| format!("Повреждён файл настроек провайдеров: {}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(UpstreamBook::default()),
-        Err(error) => Err(error).with_context(|| format!("读取上游配置失败：{}", path.display())),
+        Err(error) => Err(error).with_context(|| format!("Не удалось прочитать настройки провайдеров: {}", path.display())),
     }
 }
 
@@ -250,13 +250,13 @@ fn cc_switch_dir_override(store: &Path, home: &Path) -> Option<PathBuf> {
 /// OpenAI / Gemini 格式的要经它自己的代理转换，这里不收；两边配了同一组地址和 Key 的只收一次。
 pub fn cc_switch_profiles(db: &Path) -> Result<Vec<UpstreamProfile>> {
     if !db.is_file() {
-        bail!("没有找到 cc-switch 的数据库：{}", db.display());
+        bail!("База данных cc-switch не найдена: {}", db.display());
     }
     let connection = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .with_context(|| format!("打开 cc-switch 数据库失败：{}", db.display()))?;
+    .with_context(|| format!("Не удалось открыть базу данных cc-switch: {}", db.display()))?;
     let mut statement = connection.prepare(
         "SELECT id, app_type, name, settings_config, COALESCE(meta, '{}') FROM providers \
          WHERE app_type IN ('claude', 'claude-desktop') \
@@ -291,8 +291,8 @@ pub fn cc_switch_profiles(db: &Path) -> Result<Vec<UpstreamProfile>> {
     }
     if profiles.is_empty() && other_formats > 0 {
         bail!(
-            "cc-switch 里的 {other_formats} 个 Claude 供应商都不是 Anthropic 格式（例如 OpenAI Chat），\
-             它们要经 cc-switch 自己的代理转换，ClaudeMom 没法直连。可以在 ClaudeMom 里手动添加 Anthropic 格式的地址和 Key。"
+            "Провайдеров Claude в cc-switch с несовместимым форматом: {other_formats}. \
+             Добавьте вручную адрес и ключ провайдера с форматом Anthropic."
         );
     }
     Ok(profiles)
@@ -405,9 +405,9 @@ pub fn codex_plus_plus_profile(state_dir: &Path) -> Result<UpstreamProfile> {
     let path = state_dir.join("gateway.json");
     let gateway: Value = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("Codex++ 网关配置损坏：{}", path.display()))?,
+            .with_context(|| format!("Повреждены настройки шлюза Codex++: {}", path.display()))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-        Err(error) => return Err(error).with_context(|| format!("读取 Codex++ 网关配置失败：{}", path.display())),
+        Err(error) => return Err(error).with_context(|| format!("Не удалось прочитать настройки шлюза Codex++: {}", path.display())),
     };
     // 本机网关端口：Codex++ 迁移过端口时记在 protocol-proxy-port，没有就是默认的 57321。
     let port = std::fs::read_to_string(state_dir.join("protocol-proxy-port"))
@@ -433,7 +433,7 @@ pub fn codex_plus_plus_profile(state_dir: &Path) -> Result<UpstreamProfile> {
             });
         }
     }
-    bail!("Codex++ 里还没有接入 Claude：先在 Codex++ 的「Agent 接入」里接入 Claude Code 或 Claude Desktop")
+    bail!("Добавьте Claude Code или Claude Desktop в разделе подключения агентов Codex++")
 }
 
 /// Codex++ 的状态目录（`~/.codex-session-delete`）。
@@ -463,10 +463,11 @@ pub struct UpstreamModel {
 /// 带 `/v1` 的地址对话一定失败；模型列表这边如果迁就它，会把配置错误藏到发消息时才暴露。
 fn model_list_urls(base_url: &str) -> Result<Vec<reqwest::Url>> {
     let base = reqwest::Url::parse(base_url.trim())
-        .with_context(|| format!("Base URL 不是有效地址：{base_url}"))?;
+        .with_context(|| format!("Некорректный базовый URL: {base_url}"))?;
+    ensure!(matches!(base.scheme(), "http" | "https"), "Базовый URL должен начинаться с http:// или https://");
     let path = base.path().trim_end_matches('/');
-    if path.ends_with("/v1") {
-        bail!("Base URL 不要带 /v1（{}）：本地服务会直接拼 /v1/messages，请写成根地址", base_url.trim());
+    if path.ends_with("/v1") || path.ends_with("/v1/messages") {
+        bail!("Укажите базовый URL без /v1 ({}). Локальный сервис добавляет /v1/messages сам", base_url.trim());
     }
     let mut urls = Vec::new();
     let mut push = |path: &str| {
@@ -511,34 +512,37 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<UpstreamM
             .header("anthropic-version", "2023-06-01")
             .send()
             .await
-            .with_context(|| format!("请求模型列表失败：{url}"))?;
+            .with_context(|| format!("Не удалось запросить список моделей: {url}"))?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        if matches!(status.as_u16(), 401 | 403) {
+            bail!("Провайдер отклонил запрос ({status}). Проверьте API-ключ и доступ к модели для этого базового URL.");
+        }
         if may_try_next(status.as_u16()) {
             missing.push(url.to_string());
             continue;
         }
+        let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
             let detail: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-            bail!("上游返回 {status}：{detail}（{url}）");
+            bail!("Провайдер вернул {status}: {detail} ({url}).");
         }
-        let models = parse_models(&body).with_context(|| format!("{url} 返回的模型列表无法解析"))?;
+        let models = parse_models(&body).with_context(|| format!("Не удалось разобрать список моделей от {url}"))?;
         if models.is_empty() {
-            bail!("{url} 没有返回模型");
+            bail!("Провайдер {url} не вернул модели");
         }
         return Ok(models);
     }
-    bail!("没有找到模型列表接口（试过 {}）", missing.join("、"))
+    bail!("Интерфейс списка моделей не найден. Проверены адреса: {}", missing.join(", "))
 }
 
 fn parse_models(body: &str) -> Result<Vec<UpstreamModel>> {
-    let value: Value = serde_json::from_str(body).context("模型列表不是 JSON")?;
+    let value: Value = serde_json::from_str(body).context("Список моделей получен в формате, отличном от JSON")?;
     // Anthropic / Magpie / Codex++ 用 data；个别 OpenAI 兼容网关用 models。
     let entries = value
         .get("data")
         .or_else(|| value.get("models"))
         .and_then(Value::as_array)
-        .context("模型列表里没有 data 字段")?;
+        .context("В списке моделей отсутствует поле data")?;
     let mut seen = BTreeMap::new();
     let mut models = Vec::new();
     for entry in entries {
@@ -721,7 +725,7 @@ mod tests {
             .unwrap();
         drop(connection);
         let error = format!("{:#}", cc_switch_profiles(&db).unwrap_err());
-        assert!(error.contains("1 个") && error.contains("Anthropic 格式"), "{error}");
+        assert!(error.contains(": 1") && error.contains("форматом Anthropic"), "{error}");
     }
 
     #[test]
@@ -825,9 +829,9 @@ mod tests {
         assert_eq!(urls("http://127.0.0.1:3425"), ["http://127.0.0.1:3425/v1/models"]);
         assert_eq!(urls("http://127.0.0.1:58001/gw/claude"), ["http://127.0.0.1:58001/gw/claude/v1/models"]);
         // Base URL 带 /v1 时直接报错：这类配置发消息本来就会失败，不能把错误藏起来。
-        for base in ["https://api.example.com/v1", "https://api.example.com/v1/"] {
+        for base in ["https://api.example.com/v1", "https://api.example.com/v1/", "https://api.example.com/v1/messages"] {
             let error = format!("{:#}", model_list_urls(base).unwrap_err());
-            assert!(error.contains("不要带 /v1"), "{error}");
+            assert!(error.contains("без /v1"), "{error}");
         }
         // 大小写不敏感地识别 /anthropic 后缀，路径本身保留原样；结尾斜杠忽略。
         assert_eq!(&urls("https://api.deepseek.com/Anthropic/")[1..], &urls("https://api.deepseek.com/anthropic")[1..]);

@@ -1,81 +1,47 @@
 # ClaudeMom
 
-**不用 Claude 账号！把 API Key 变成登录模式，Claude 桌面版全功能解锁（汉化 / 语音 / 电脑控制）**
+ClaudeMom — приложение для macOS и Windows, которое направляет запросы Claude Desktop к выбранному Anthropic-совместимому провайдеру. В ClaudeMom можно хранить несколько провайдеров, выбирать модели, настраивать голосовой ввод и управлять локальным сервисом.
 
 <img src="docs/images/cover.jpg" alt="ClaudeMom" width="640">
 
-Claude 桌面版一直有两种用法：
+## Установка и запуск
 
-- **登录官方账号**：完整功能，Chat / Code / Cowork、电脑控制、语音输入都在
-- **填 API Key（第三方 / 3p 模式）**：能用，但很多功能入口直接没了
+1. Установите официальный Claude Desktop и Node.js 22 или новее.
+2. Установите ClaudeMom из раздела Releases своего репозитория.
+3. Добавьте базовый URL и ключ провайдера либо импортируйте настройки из cc-switch, Magpie или Codex++. Выберите модель по умолчанию.
+4. Для сохранённого интерфейса подтвердите доверие к локальному сертификату. Затем нажмите «Запустить Claude» в ClaudeMom.
 
-ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成「登录模式」**。Claude 桌面版看到的是一个已登录的账号，界面和功能都是登录版的；实际的模型请求走你自己的 Base URL + Key。
+Сохранённый интерфейс поддерживает русскую локаль и голосовой ввод с локальной моделью SenseVoice. Во встроенном интерфейсе доступны языки из установленной версии Claude Desktop. Доступность Cowork и управления компьютером также зависит от системных требований Claude.
 
-不需要 Claude 账号，不改原版应用，不动官方登录态，官方 App 照常更新。
+Если Claude не может подтвердить вход или открыть рабочую среду, проверьте состояние локального сервиса в ClaudeMom. При сообщении провайдера об ошибке 401 или 403 проверьте базовый URL, ключ и доступ к модели. Кнопка «Загрузить модели» проверяет доступ к списку моделей у провайдера. Если настройки менялись, полностью завершите Claude и запустите его через ClaudeMom снова.
 
-下载：[Releases](https://github.com/BigPizzaV3/ClaudeMom/releases/latest)（macOS 通用版 dmg / Windows exe）
+## Разработка
 
-友情链接：<a href="https://linux.do">LINUX DO</a>
-
-## 三种接入方式对比
-
-| | 登录官方账号 | API Key（3p 模式） | **ClaudeMom** |
-|---|---|---|---|
-| 需要 Claude 账号 | 要 | 不要 | **不要** |
-| 模型来源 | 官方 | 你的 Key | **你的 Key** |
-| Chat / Code / Cowork | ✅ | 部分 | **✅** |
-| 电脑控制 / 语音输入 | ✅ | ❌ | **✅** |
-| 中文界面 | ✅ 但是不敢开 | ❌ | **✅** |
-
-## 原理
-
-本地起一个兼容服务，接管 Claude 桌面版的账号和功能请求：账号信息、功能开关按「已登录」返回，对话请求转发到你配置的上游。证书只在本机生效，随时可以取消信任。
-
-## 功能
-
-- **登录模式体验**：Chat / Code / Cowork 三个页签都能用，是原版客户端，不是网页套壳
-- **多组上游**：每组一个 Base URL + Key（Anthropic 兼容，和 `ANTHROPIC_BASE_URL` 同语义），随时切换，可拉取模型列表
-- **一键导入**：cc-switch 的 Claude 供应商；也可以把 Magpie 的本机网关当上游
-- **界面汉化**：完整中文界面
-- **语音输入**：本地离线听写（SenseVoice），音频不出本机
-- **电脑控制 / 后台模式**：较新的 macOS 上 Claude 会提示「暂不支持后台模式」，高级里有开关可以解除版本限制（默认关）
-- **Code 页签和命令行共用 `~/.claude`**：终端、其他工具里建的 Claude Code 会话也会出现在 Desktop 左侧列表
-- **自动更新**；macOS 版已签名 + 公证，下载即可打开
-
-<img src="docs/images/claudemom.png" alt="ClaudeMom 主界面" width="640">
-
-<img src="docs/images/claude-desktop.jpg" alt="Claude 桌面版登录模式" width="640">
-
-## 使用
-
-1. 先装好官方 Claude Desktop 和 Node.js 22+
-2. 打开 ClaudeMom，第一次按提示信任本地证书（只在本机生效）
-3. 添加上游（或从 cc-switch 导入），选默认模型
-4. 点「启动 Claude」，进去就是登录版界面
-
-欢迎提 issue 和 PR，一起把 Claude 桌面版用得更顺手！
-
-## 结构
-
-| 目录 | 说明 |
-|---|---|
-| `crates/claude-local` | 核心：本地兼容服务（`runtime/`）、证书、profile 切换、启动 / 停止、听写。 |
-| `apps/claude-mom` | ClaudeMom 桌面程序（Tauri + React）。 |
-
-## 开发
+Из каталога `apps/claude-mom`:
 
 ```bash
-cd apps/claude-mom
-npm install
-npm run check && npm test          # 前端
-cargo test --workspace             # Rust（在仓库根目录）
-npx tauri build --bundles app      # 打包 macOS .app
-node scripts/relaunch-local.mjs    # 构建并重启本地实例（在仓库根目录）
+npm ci
+npm run check
+npm test
+npm run dev         # Tauri и Vite на поддерживаемой платформе
+npm run vite:dev    # только веб-интерфейс
 ```
 
-核心的 Node 测试：`cd crates/claude-local/runtime && node --test managed.test.mjs proxy.test.mjs`
-（需要本地测试证书：`scripts/gen-ca.sh`）。
+Vite подхватывает изменения React в режиме разработки. Для Rust используйте `cargo test --locked --workspace` из корня репозитория. Тесты локального Node-сервиса запускаются из `crates/claude-local/runtime`:
 
-## 许可
+```bash
+bash scripts/gen-ca.sh
+node --test --test-timeout=120000 managed.test.mjs proxy.test.mjs page-runtime.test.mjs ext-backend.test.mjs scripts/*.test.mjs
+```
+
+Код локального сервиса, управления сертификатами, профилями и диктовки находится в `crates/claude-local`. Интерфейс React и оболочка Tauri находятся в `apps/claude-mom`. Для локальной пересборки и запуска на macOS есть `node scripts/relaunch-local.mjs`.
+
+## Обновления
+
+Установленная сборка из релиза периодически проверяет ленту релизов и загружает подписанный пакет в фоне. Локальные сборки для разработки не обращаются к ленте релизов. Кнопка установки становится доступной после сохранения правок провайдера и завершения Claude и локального сервиса.
+
+Релизный workflow формирует ленту обновлений для того GitHub-репозитория, где он запущен. Для выпуска из форка задайте публичный ключ в переменной GitHub Actions `CLAUDEMOM_UPDATER_PUBLIC_KEY` и соответствующий приватный ключ в секрете `TAURI_SIGNING_PRIVATE_KEY`. Сборка для macOS использует и существующие секреты подписи и нотарификации, перечисленные в workflow. Установите первую сборку форка, чтобы она получила его адрес ленты и публичный ключ. Последующие обновления поступают из опубликованных подписанных релизов.
+
+## Лицензия
 
 AGPL-3.0-only

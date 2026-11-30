@@ -270,6 +270,12 @@ export function withProjectContext(payload, context) {
 // 删除、归档项目的确认框正文是服务端按账号下发的 gated 文案（bootstrap.gated_messages，键是 `secret:<id>`）；
 // 没有时确认按钮一直是灰的。录制模板里没有这几条，这里补上自己写的。
 const PROJECT_MESSAGES = {
+  ru: {
+    "secret:1lztl35": "Проект, его материалы и все чаты будут удалены без возможности восстановления.",
+    "secret:1rdcf6l": "Выбранные проекты ({count}), их материалы и чаты будут удалены без возможности восстановления.",
+    "secret:nwsiqa": "Проект пропадёт из списка. Его можно восстановить из <link>архива проектов</link>.",
+    "secret:1q9omgc": "Выбранные проекты ({count}) пропадут из списка. Их можно восстановить из <link>архива проектов</link>.",
+  },
   "zh-Hans": {
     "secret:1lztl35": "项目会被永久删除，连同它的知识和里面的所有对话。此操作无法撤销。",
     "secret:1rdcf6l": "这 {count} 个项目会被永久删除，连同它们的知识和里面的所有对话。此操作无法撤销。",
@@ -287,7 +293,7 @@ const PROJECT_MESSAGES = {
 /** 给 bootstrap 的 gated_messages 补上项目确认框的文案（已有的不动；打包格式的不动）。 */
 export function withProjectMessages(gated) {
   if (!isRecord(gated) || gated.packed || !isRecord(gated.messages)) return gated;
-  const extra = PROJECT_MESSAGES[gated.locale === "zh-Hans" ? "zh-Hans" : "en-US"];
+  const extra = Object.hasOwn(PROJECT_MESSAGES, gated.locale) ? PROJECT_MESSAGES[gated.locale] : PROJECT_MESSAGES["en-US"];
   return { ...gated, messages: { ...extra, ...gated.messages } };
 }
 

@@ -42,9 +42,11 @@ const officialAssets = runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
 const LOCALIZATION_SHIM_PATH = "/__codex_plus/claude-localization.js";
-const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
-  ? fs.readFileSync(path.join(here, "page-shim.js"))
-  : null;
+const localizationShim = (() => {
+  if (!runtime.managed || runtime.recordedDir || !runtime.localization) return null;
+  const source = fs.readFileSync(path.join(here, "page-shim.js"), "utf8");
+  return runtime.locale === "ru" ? source.replace("var LOCALE = 'zh-Hans';", "var LOCALE = 'ru';") : source;
+})();
 
 const LOCAL_CATALOG_VERSION = "local.local";
 
@@ -69,7 +71,7 @@ function addLocalizationShim(html, officialLocales) {
   for (const locale of officialLocales) {
     if (!catalogs.has(locale)) catalogs.set(locale, LOCAL_CATALOG_VERSION);
   }
-  catalogs.set("zh-Hans", catalogs.get("zh-Hans") ?? LOCAL_CATALOG_VERSION);
+  catalogs.set(runtime.locale, catalogs.get(runtime.locale) ?? LOCAL_CATALOG_VERSION);
   const catalogValue = [...catalogs]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([locale, versions]) => `${locale}:${versions}`)
@@ -215,6 +217,12 @@ const TEMPLATE_SHELL = (() => {
     return null;
   }
 })();
+const localizedTemplateShell = TEMPLATE_SHELL && runtime.locale === "ru" && localizationShim
+  ? Buffer.from(addLocalizationShim(TEMPLATE_SHELL.toString("utf8"), []))
+  : TEMPLATE_SHELL;
+const russianCatalogVersions = runtime.locale === "ru" && TEMPLATE_SHELL
+  ? TEMPLATE_SHELL.toString("utf8").match(/data-i18n-catalogs="[^"]*?\bru:([0-9a-f]{12})\.([0-9a-f]{12})(?=[,"])/)
+  : null;
 const READ_CACHE = POC_DIR ? path.join(POC_DIR, ".cache") : CACHE_DIR;
 
 const LOG = arg("log", "1") !== "0";
@@ -419,10 +427,9 @@ const i18nMap = (() => {
   return m;
 })();
 
-function readI18n(file) {
-  if (!file) return {};
+function parseI18n(body) {
   try {
-    const catalog = JSON.parse(fs.readFileSync(file, "utf8"));
+    const catalog = JSON.parse(body);
     return catalog && !Array.isArray(catalog) && typeof catalog === "object" &&
       Object.values(catalog).every((value) => typeof value === "string") ? catalog : {};
   } catch {
@@ -430,24 +437,42 @@ function readI18n(file) {
   }
 }
 
-// app.asar 的词表只覆盖桌面壳；主界面需要完整 Web 词表。
+function readI18n(file) {
+  if (!file) return {};
+  try {
+    return parseI18n(fs.readFileSync(file, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+// The packaged desktop catalog and the web catalog can contain different keys.
 const I18N_DIR = path.join(here, "i18n");
 const WEB_I18N_DIR = process.env.CLAUDE_LOCAL_WEB_I18N_DIR || path.resolve(here, "../assets/localization/catalogs");
 const i18nResponses = new Map();
-function localI18n(pathname) {
+function localI18n(pathname, downloaded = {}) {
   const match = pathname.match(/^\/i18n\/(?:(s|dynamic)\/)?([a-zA-Z-]+)\.json$/);
   if (!match) return null;
   if (i18nResponses.has(pathname)) return i18nResponses.get(pathname);
   const [, kind, requestedLocale] = match;
-  const locale = runtime.localization || requestedLocale === "zh-CN"
-    ? "zh-Hans"
-    : requestedLocale;
+  const locale = runtime.locale === "ru"
+    ? (requestedLocale === "ru-RU" ? "ru" : requestedLocale)
+    : (runtime.localization || requestedLocale === "zh-CN" ? "zh-Hans" : requestedLocale);
+  if (runtime.locale === "ru" && locale !== "ru") return null;
   const base = `${locale}.json`;
+  const installed = locale === "ru"
+    ? parseI18n(officialAssets?.read(`/i18n/${kind === "dynamic" ? "dynamic/" : ""}${base}`)?.body)
+    : {};
   const catalog = kind === "dynamic" ? {
+    ...installed,
+    ...downloaded,
     ...readI18n(path.join(WEB_I18N_DIR, "dynamic", base)),
     ...readI18n(i18nMap.get(pathname)),
   } : {
-    ...(!dataManaged ? readI18n(path.join(POC_I18N || I18N_DIR, base)) : {}),
+    ...(locale === "ru" || !dataManaged ? readI18n(path.join(I18N_DIR, base)) : {}),
+    ...(!dataManaged && POC_I18N ? readI18n(path.join(POC_I18N, base)) : {}),
+    ...installed,
+    ...downloaded,
     ...readI18n(path.join(WEB_I18N_DIR, base)),
     ...readI18n(i18nMap.get(`/i18n/${base}`)),
     ...readI18n(path.join(WEB_I18N_DIR, `${locale}.overrides.json`)),
@@ -466,7 +491,7 @@ function localI18n(pathname) {
     }
   }
   const body = Buffer.from(JSON.stringify(catalog));
-  i18nResponses.set(pathname, body);
+  if (!russianCatalogVersions) i18nResponses.set(pathname, body);
   return body;
 }
 
@@ -739,7 +764,7 @@ function normalizeLocalIdentity(source = {}) {
     org_uuid: ORG.uuid,
     active_org_uuid: ORG.uuid,
     organization_uuid: ORG.uuid,
-    locale: runtime.localization ? "zh-Hans" : (payload.locale || "en-US"),
+    locale: runtime.localization ? runtime.locale : (payload.locale || "en-US"),
   };
 }
 
@@ -755,7 +780,7 @@ function normalizeAccountProfile(source = {}) {
     display_name: ACCOUNT.name,
     full_name: ACCOUNT.name,
     email_address: ACCOUNT.email,
-    locale: runtime.localization ? "zh-Hans" : (profile.locale || "en-US"),
+    locale: runtime.localization ? runtime.locale : (profile.locale || "en-US"),
     membership: localMembership(),
     memberships: [localMembership()],
     workspace_memberships: [localMembership()],
@@ -783,7 +808,7 @@ function localBootstrap() {
     user: fakeAccount(),
     activeOrganization: ORG,
     resolved_org_uuid: ORG.uuid,
-    locale: runtime.localization ? "zh-Hans" : "en-US",
+    locale: runtime.localization ? runtime.locale : "en-US",
     org_statsig: { user: {}, values: {}, values_hash: "local" },
     org_feature_flags: { user: {}, values: {}, values_hash: "local" },
     org_growthbook: { features: {}, hashing_algorithm: "fnv", user: {} },
@@ -800,7 +825,7 @@ function localBootstrap() {
     personalized_greeting: null,
     hold_notice: null,
     served_copy: {},
-    gated_messages: { messages: {}, gates: [], locale: runtime.localization ? "zh-Hans" : "en-US" },
+    gated_messages: { messages: {}, gates: [], locale: runtime.localization ? runtime.locale : "en-US" },
     gated_imports: {},
     ...(officialAssets ? { gated_imports_build_id: officialAssets.buildId } : {}),
   });
@@ -891,7 +916,8 @@ function resolvedBootstrap() {
   });
   result.served_copy = {
     ...result.served_copy,
-    "web.plan_name.max_20x": runtime.localization ? "Codex++ 本地网关" : "Codex++ local gateway",
+    "web.plan_name.max_20x": !runtime.localization ? "Codex++ local gateway"
+      : runtime.locale === "ru" ? "Локальный шлюз Codex++" : "Codex++ 本地网关",
   };
   // 录制账号自己的状态，不属于本地模式：身份验证待办（hold_notice）会让 Claude 弹「完成验证以继续」、拦掉回复。
   result.hold_notice = null;
@@ -903,6 +929,9 @@ function resolvedBootstrap() {
   if (!runtime.hubHome) useClassicHome(result, template);
   allowConnectorSignIn(result, template);
   allowProjectImages(result, template);
+  if (runtime.localization && runtime.locale === "ru" && result.gated_messages) {
+    result.gated_messages.locale = "ru";
+  }
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
@@ -1220,7 +1249,7 @@ function mockApi(req, res, url) {
             work_function: "", conversation_preferences: null, cowork_global_instructions: null,
             cowork_instructions_union: false, conversation_preferences_cloud_max_chars: 10000,
             conversation_preferences_over_cloud_max_chars: false,
-            locale: runtime.localization ? "zh-Hans" : "en-US", onboarding_topics: [], science_fields: [],
+            locale: runtime.localization ? runtime.locale : "en-US", onboarding_topics: [], science_fields: [],
             avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
           },
           trial_status: { eligible: false, in_trial: false, trial_status: null },
@@ -2308,6 +2337,28 @@ function upstreamCall(address, { method = "GET", headers = {}, body, limit = 8 *
 
 const fetchUpstream = (address, limit) => upstreamCall(address, { limit });
 
+const recordedCatalogs = new Map();
+
+function recordedRussianCatalog(dynamic) {
+  const cached = recordedCatalogs.get(dynamic);
+  if (cached) return cached;
+  const version = russianCatalogVersions[dynamic ? 2 : 1];
+  const kind = dynamic ? "dynamic" : "s";
+  const url = `https://assets-proxy.anthropic.com/claude-ai/v2/i18n/${kind}/ru.json?v=${version}`;
+  const result = upstreamCall(url, { timeout: 3_000 })
+    .then(({ status, body }) => status === 200 ? parseI18n(body) : {})
+    .catch(() => ({}))
+    .then((catalog) => {
+      if (!Object.keys(catalog).length) {
+        setTimeout(() => recordedCatalogs.delete(dynamic), 60_000).unref();
+      }
+      return catalog;
+    });
+  recordedCatalogs.set(dynamic, result);
+  return result;
+}
+
+
 const PLUGIN_DIRECTORY_URL = "https://api.anthropic.com/api/directory/plugins";
 const PLUGIN_LOOKUP_TTL_MS = 10 * 60_000;
 // 桌面端自己的上限是解压后 200 MB。
@@ -2697,7 +2748,7 @@ function handle(req, res, hostHeader) {
     }
     const headers = {
       "content-type": "text/javascript; charset=utf-8",
-      "content-length": localizationShim.length,
+      "content-length": Buffer.byteLength(localizationShim),
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
     };
@@ -2711,13 +2762,18 @@ function handle(req, res, hostHeader) {
     : hostName === "assets-proxy.anthropic.com" && url.pathname.startsWith(cdnI18nPrefix)
       ? url.pathname.slice("/claude-ai/v2".length)
       : null;
-  if (
-    runtime.managed &&
-    runtime.localization &&
-    localI18nPath?.startsWith("/i18n/") &&
-    ["GET", "HEAD"].includes(req.method)
-  ) {
-    const body = localI18n(localI18nPath);
+  if (runtime.managed && runtime.localization && ["GET", "HEAD"].includes(req.method) &&
+      localI18nPath && /^\/i18n\/(?:(?:s|dynamic)\/)?ru(?:-RU)?\.json$/.test(localI18nPath) &&
+      russianCatalogVersions) {
+    return recordedRussianCatalog(localI18nPath.startsWith("/i18n/dynamic/")).then((catalog) => {
+      if (!res.destroyed) sendLocalCatalog(localI18n(localI18nPath, catalog));
+    });
+  }
+  const localizedCatalog = runtime.managed && runtime.localization && ["GET", "HEAD"].includes(req.method) &&
+    localI18nPath && localI18n(localI18nPath);
+  if (localizedCatalog) return sendLocalCatalog(localizedCatalog);
+
+  function sendLocalCatalog(body) {
     const headers = {
       "content-type": "application/json; charset=utf-8",
       "content-length": body.length,
@@ -2735,13 +2791,13 @@ function handle(req, res, hostHeader) {
     const mapI18nPath = (pathname) => {
       const match = pathname.match(/^\/i18n\/(?:(s|dynamic)\/)?([a-zA-Z-]+)\.json$/);
       if (!match) return pathname;
-      if (runtime.localization) return null;
+      if (runtime.localization && runtime.locale !== "ru") return null;
       return `/i18n/${match[1] === "dynamic" ? "dynamic/" : ""}${match[2]}.json`;
     };
     if (isMainClaudeHost && (
       url.pathname.startsWith("/assets/") ||
       url.pathname.startsWith("/audio/") ||
-      url.pathname.startsWith("/i18n/") && !runtime.localization ||
+      url.pathname.startsWith("/i18n/") ||
       url.pathname.startsWith("/images/") ||
       ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
         "/frame-connect.html", "/frame-manage.html", "/frame-shell.html", "/scc.json",
@@ -2753,7 +2809,7 @@ function handle(req, res, hostHeader) {
       if (
         pathname.startsWith("/assets/") ||
         pathname.startsWith("/audio/") ||
-        pathname.startsWith("/i18n/") && !runtime.localization ||
+        pathname.startsWith("/i18n/") ||
         pathname.startsWith("/images/") ||
         ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
           "/frame-connect.html", "/frame-manage.html", "/frame-shell.html", "/scc.json",
@@ -2948,7 +3004,8 @@ function handle(req, res, hostHeader) {
       });
       return res.end(hit);
     }
-    return json(res, {});
+    if (runtime.locale !== "ru") return json(res, {});
+    return proxyUpstream(req, res, url);
   }
 
   // claude.ai 上的托管设置/policy 端点（同 api.anthropic.com 的 mock，schema 照解包校验器）
@@ -2988,10 +3045,10 @@ function handle(req, res, hostHeader) {
     !path.extname(url.pathname) &&
     !/^\/(?:api|edge-api|v1|claudeai-rpc)(?:\/|$)/.test(url.pathname)
   ) {
-    const shell = addExtensions(TEMPLATE_SHELL);
+    const shell = addExtensions(localizedTemplateShell);
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
-      "content-length": shell.length,
+      "content-length": Buffer.byteLength(shell),
       "cache-control": "no-store",
       ...(url.pathname === "/new" ? { "set-cookie": activeOrgCookies() } : {}),
     });

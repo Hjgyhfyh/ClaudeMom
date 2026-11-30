@@ -93,7 +93,7 @@ async fn get(client: &reqwest::Client, urls: &[String]) -> Result<Vec<u8>> {
             let status = response.status();
             ensure!(status.is_success(), "{status}");
             let body = response.bytes().await?;
-            ensure!(body.len() <= MAX_BYTES, "文件太大");
+            ensure!(body.len() <= MAX_BYTES, "Файл слишком большой");
             anyhow::Ok(body.to_vec())
         };
         match attempt.await {
@@ -114,8 +114,8 @@ pub async fn fetch() -> Result<Vec<MarketEntry>> {
         format!("https://raw.githubusercontent.com/{MARKET_REPO}/dist/market.json"),
         format!("https://cdn.jsdelivr.net/gh/{MARKET_REPO}@dist/market.json"),
     ];
-    let body = get(&client()?, &urls).await.context("读不到扩展市场")?;
-    let index: Index = serde_json::from_slice(&body).context("扩展市场的目录格式不对")?;
+    let body = get(&client()?, &urls).await.context("Не удалось открыть каталог расширений")?;
+    let index: Index = serde_json::from_slice(&body).context("Некорректный формат каталога расширений")?;
     Ok(index
         .extensions
         .into_iter()
@@ -126,22 +126,22 @@ pub async fn fetch() -> Result<Vec<MarketEntry>> {
 
 /// 把条目对应的扩展下载到 `to`：先清单（id、版本要和目录里的一致），再清单列出的文件。
 async fn download(entry: &MarketEntry, to: &Path) -> Result<()> {
-    ensure!(entry.valid(), "市场条目不合规");
+    ensure!(entry.valid(), "Некорректная запись каталога");
     let client = client()?;
-    let raw = get(&client, &entry.file_urls("manifest.json")).await.context("下载 manifest.json 失败")?;
+    let raw = get(&client, &entry.file_urls("manifest.json")).await.context("Не удалось загрузить manifest.json")?;
     let manifest = parse_manifest(&raw, Some(&entry.id))?;
     ensure!(
         manifest.version == entry.version,
-        "仓库里的版本（{}）和市场目录里的（{}）对不上",
+        "Версия в репозитории ({}) отличается от версии в каталоге ({})",
         manifest.version,
         entry.version
     );
     std::fs::write(to.join("manifest.json"), &raw)?;
     let mut total = raw.len();
     for file in manifest.scripts.iter().chain(&manifest.styles) {
-        let body = get(&client, &entry.file_urls(file)).await.with_context(|| format!("下载 {file} 失败"))?;
+        let body = get(&client, &entry.file_urls(file)).await.with_context(|| format!("Не удалось загрузить {file}"))?;
         total += body.len();
-        ensure!(total <= MAX_BYTES, "扩展太大：最多 {} MB", MAX_BYTES / 1024 / 1024);
+        ensure!(total <= MAX_BYTES, "Превышен допустимый размер расширения ({} МБ)", MAX_BYTES / 1024 / 1024);
         let target = to.join(file);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;

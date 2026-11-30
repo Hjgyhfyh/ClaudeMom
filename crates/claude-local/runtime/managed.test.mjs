@@ -189,6 +189,8 @@ before(async () => {
   fs.writeFileSync(path.join(root, "runtime", "mock", "bootstrap.json"), JSON.stringify({ privateFixture: "must-not-leak" }));
   fs.writeFileSync(path.join(root, "runtime", "mock", "api", "account_profile.json"), JSON.stringify({ privateFixture: "must-not-leak" }));
   fs.mkdirSync(path.join(root, "catalogs"), { recursive: true });
+  fs.copyFileSync(new URL("../assets/localization/catalogs/ru.overrides.json", import.meta.url),
+    path.join(root, "catalogs", "ru.overrides.json"));
   fs.writeFileSync(path.join(root, "catalogs", "zh-Hans.json"), JSON.stringify({ message: "translated" }));
   fs.mkdirSync(path.join(root, "cache"), { recursive: true });
   fs.writeFileSync(path.join(root, "cache", "private-recorded.json"), JSON.stringify({ url: "claude.ai/edge-api/bootstrap", status: 200 }));
@@ -252,6 +254,69 @@ test("managed readiness reports an assigned port and health polling is not clien
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
+});
+
+test("Russian localization serves the catalog and keeps other locales separate", async () => {
+  const russian = await start({ CLAUDE_LOCAL_LOCALE: "ru" });
+  try {
+    const shell = await request(russian, "/new", { host: "claude.ai" });
+    assert.match(shell.bytes.toString("utf8"), /ru:local\.local/);
+    const shim = await request(russian, "/__codex_plus/claude-localization.js", { host: "claude.ai" });
+    assert.match(shim.bytes.toString("utf8"), /var LOCALE = 'ru'/);
+    const bootstrap = await request(russian, "/api/bootstrap", { host: "claude.ai" });
+    assert.equal(bootstrap.json.locale, "ru");
+    for (const locale of ["ru", "ru-RU"]) {
+      const catalog = await request(russian, `/i18n/s/${locale}.json`, { host: "claude.ai" });
+      assert.equal(catalog.json.I4Bp6CiVsZ, "Не удалось запустить рабочую среду Claude");
+      assert.equal(catalog.json.uemuBh, "Не удалось подтвердить вход");
+    }
+    const english = await request(russian, "/i18n/s/en-US.json", { host: "claude.ai" });
+    assert.equal(english.status, 200);
+    assert.equal(english.json.I4Bp6CiVsZ, undefined);
+  } finally {
+    await stop(russian);
+  }
+});
+
+test("recorded Russian catalogs use the selected template version and fall back locally", async () => {
+  const calls = [];
+  const upstream = http.createServer((req, res) => {
+    calls.push(req.url);
+    assert.equal(req.headers.authorization, undefined);
+    res.writeHead(req.url.includes("/dynamic/") ? 503 : 200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ greeting: "Здравствуйте", I4Bp6CiVsZ: "upstream text" }));
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const runtimeDir = path.join(root, "russian-template-runtime");
+  fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
+  const mock = path.join(runtimeDir, "mock");
+  fs.writeFileSync(path.join(mock, ".codex-plus-template"), "");
+  fs.writeFileSync(path.join(mock, "shell.html"), `<html data-build-id="recorded"><head><meta name="i18n-catalogs" data-i18n-catalogs="ru:abcdef012345.123456abcdef"></head><body>${"я".repeat(5000)}</body></html>`);
+  let instance;
+  try {
+    instance = await start({
+      CLAUDE_LOCAL_LOCALE: "ru",
+      CLAUDE_LOCAL_UPSTREAM_MAP: JSON.stringify({ "assets-proxy.anthropic.com": `http://127.0.0.1:${upstream.address().port}` }),
+    }, runtimeDir);
+    const shell = await request(instance, "/new", { host: "claude.ai" });
+    assert.equal(shell.bytes.length, Number(shell.headers["content-length"]));
+    assert.match(shell.bytes.toString("utf8"), /claude-localization\.js/);
+    const catalog = await request(instance, "/i18n/s/ru.json?v=untrusted", { host: "claude.ai" });
+    assert.equal(catalog.json.greeting, "Здравствуйте");
+    assert.equal(catalog.json.I4Bp6CiVsZ, "Не удалось запустить рабочую среду Claude");
+    const repeated = await request(instance, "/claude-ai/v2/i18n/s/ru.json", { host: "assets-proxy.anthropic.com" });
+    assert.deepEqual(repeated.json, catalog.json);
+    const dynamic = await request(instance, "/i18n/dynamic/ru.json", { host: "claude.ai" });
+    assert.deepEqual(dynamic.json, {});
+    assert.deepEqual(calls, [
+      "/claude-ai/v2/i18n/s/ru.json?v=abcdef012345",
+      "/claude-ai/v2/i18n/dynamic/ru.json?v=123456abcdef",
+    ]);
+  } finally {
+    await stop(instance);
+    upstream.close();
+  }
 });
 
 test("fresh managed profile serves the installed official shell and bounded ASAR resources", async () => {

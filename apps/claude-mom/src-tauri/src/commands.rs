@@ -69,9 +69,20 @@ fn respond<T>(result: anyhow::Result<(UpstreamBook, T)>, message: impl FnOnce(T)
 
 
 #[tauri::command]
+pub fn claude_mom_updates_configured(app: tauri::AppHandle) -> bool {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|updater| updater.get("endpoints"))
+        .and_then(Value::as_array)
+        .is_some_and(|endpoints| !endpoints.is_empty())
+}
+
+#[tauri::command]
 pub fn claude_mom_load() -> CommandResult<BookPayload> {
     match load() {
-        Ok(book) => ok("已读取上游。", book.into()),
+        Ok(book) => ok("Провайдеры загружены.", book.into()),
         Err(error) => failed(&format!("{error:#}"), BookPayload::default()),
     }
 }
@@ -86,7 +97,7 @@ pub fn claude_mom_save_profile(profile: UpstreamProfile, activate: Option<bool>)
         }
         Ok(book.profiles.iter().find(|item| item.id == id).map(|item| item.name.clone()).unwrap_or_default())
     });
-    respond(result, |name| format!("已保存「{name}」。"), "保存上游失败")
+    respond(result, |name| format!("Провайдер «{name}» сохранён."), "Не удалось сохранить провайдера")
 }
 
 #[tauri::command]
@@ -96,7 +107,7 @@ pub fn claude_mom_delete_profile(id: String) -> CommandResult<BookPayload> {
         book.remove(&id);
         Ok(name)
     });
-    respond(result, |name| format!("已删除「{name}」。"), "删除上游失败")
+    respond(result, |name| format!("Провайдер «{name}» удалён."), "Не удалось удалить провайдера")
 }
 
 #[tauri::command]
@@ -107,11 +118,11 @@ pub fn claude_mom_set_active(id: String) -> CommandResult<BookPayload> {
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.name.clone())
-            .ok_or_else(|| anyhow::anyhow!("这组上游已经不在了"))?;
+            .ok_or_else(|| anyhow::anyhow!("Провайдер больше не существует"))?;
         book.active_id = Some(id.clone());
         Ok(name)
     });
-    respond(result, |name| format!("已切换到「{name}」，重新启动 Claude 后生效。"), "切换上游失败")
+    respond(result, |name| format!("Провайдер «{name}» начнёт действовать после перезапуска Claude."), "Не удалось сменить провайдера")
 }
 
 /// 从其他工具导入：`ccswitch` / `magpie` / `codexpp`。网关类来源（Magpie、Codex++）没有模型时顺手拉一次。
@@ -126,14 +137,14 @@ pub async fn claude_mom_import(source: String) -> CommandResult<BookPayload> {
         claude_mom::SOURCE_CODEX_PLUS_PLUS => {
             claude_mom::codex_plus_plus_profile(&claude_mom::codex_plus_plus_state_dir()).map(|profile| vec![profile])
         }
-        other => Err(anyhow::anyhow!("未知的导入来源：{other}")),
+        other => Err(anyhow::anyhow!("Неизвестный источник импорта: {other}")),
     };
     let mut imported = match imported {
         Ok(imported) => imported,
         Err(error) => return failed(&format!("{error:#}"), load().unwrap_or_default().into()),
     };
     if imported.is_empty() {
-        return failed("没有找到可导入的 Claude 供应商（只导入 Anthropic 格式的）。", load().unwrap_or_default().into());
+        return failed("Провайдеры Claude с форматом Anthropic для импорта не найдены.", load().unwrap_or_default().into());
     }
     let mut unreachable = Vec::new();
     for profile in imported.iter_mut().filter(|profile| profile.models.is_empty()) {
@@ -161,20 +172,20 @@ pub async fn claude_mom_import(source: String) -> CommandResult<BookPayload> {
     respond(
         result,
         |(added, updated)| {
-            let mut message = format!("已导入：新增 {added} 组，更新 {updated} 组。");
+            let mut message = format!("Импорт завершён. Добавлено: {added}. Обновлено: {updated}.");
             if !unreachable.is_empty() {
-                message.push_str(&format!("{} 暂时连不上，模型列表稍后再拉。", unreachable.join("、")));
+                message.push_str(&format!(" Не удалось получить список моделей от {}. Повторите попытку позже.", unreachable.join(", ")));
             }
             message
         },
-        "导入失败",
+        "Ошибка импорта",
     )
 }
 
 #[tauri::command]
 pub async fn claude_mom_fetch_models(base_url: String, api_key: String) -> CommandResult<ModelsPayload> {
     match claude_mom::fetch_models(&base_url, &api_key).await {
-        Ok(models) => ok(&format!("拉到 {} 个模型。", models.len()), ModelsPayload { models }),
+        Ok(models) => ok(&format!("Моделей получено: {}.", models.len()), ModelsPayload { models }),
         Err(error) => failed(&format!("{error:#}"), ModelsPayload::default()),
     }
 }
@@ -191,7 +202,7 @@ pub async fn claude_mom_set_voice(enabled: bool) -> CommandResult<Value> {
     .unwrap_or_else(|error| Err(anyhow::anyhow!("{error}")));
     match result {
         Ok(status) => ok(
-            if enabled { "原生听写已打开，重新启动 Claude 后在输入框里能看到麦克风。" } else { "原生听写已关闭。" },
+            if enabled { "Голосовой ввод включён. Микрофон появится после перезапуска Claude." } else { "Голосовой ввод выключен." },
             serde_json::to_value(status).unwrap_or_default(),
         ),
         Err(error) => failed(&format!("{error:#}"), json!({})),
@@ -203,18 +214,18 @@ pub async fn claude_mom_set_voice(enabled: bool) -> CommandResult<Value> {
 #[tauri::command]
 pub async fn claude_local_status() -> CommandResult<Value> {
     match tauri::async_runtime::spawn_blocking(claude_local::status).await {
-        Ok(Ok(status)) => ok("Claude 状态已读取。", serde_json::to_value(status).unwrap_or_default()),
+        Ok(Ok(status)) => ok("Состояние Claude получено.", serde_json::to_value(status).unwrap_or_default()),
         Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
-        Err(error) => failed(&format!("Claude 状态读取失败：{error}"), json!({})),
+        Err(error) => failed(&format!("Не удалось проверить состояние Claude: {error}"), json!({})),
     }
 }
 
 #[tauri::command]
 pub async fn claude_local_configure(config: claude_local::ClaudeLocalSettings) -> CommandResult<Value> {
     match tauri::async_runtime::spawn_blocking(move || claude_local::configure(config)).await {
-        Ok(Ok(status)) => ok("设置已保存。", serde_json::to_value(status).unwrap_or_default()),
+        Ok(Ok(status)) => ok("Настройки сохранены.", serde_json::to_value(status).unwrap_or_default()),
         Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
-        Err(error) => failed(&format!("保存设置失败：{error}"), json!({})),
+        Err(error) => failed(&format!("Не удалось сохранить настройки: {error}"), json!({})),
     }
 }
 
@@ -226,7 +237,7 @@ pub async fn claude_local_action(action: String) -> CommandResult<Value> {
             let status = claude_local::status().ok().and_then(|status| serde_json::to_value(status).ok());
             failed(&format!("{error:#}"), status.unwrap_or_else(|| json!({})))
         }
-        Err(error) => failed(&format!("操作失败：{error}"), json!({})),
+        Err(error) => failed(&format!("Не удалось выполнить действие: {error}"), json!({})),
     }
 }
 
@@ -241,7 +252,7 @@ fn extensions_payload() -> ExtensionsPayload {
     ExtensionsPayload { extensions: claude_local::extensions::list() }
 }
 
-const REFRESH_HINT: &str = "刷新 Claude 页面（Cmd/Ctrl+R）生效。";
+const REFRESH_HINT: &str = "Обновите страницу Claude (Cmd/Ctrl+R), чтобы применить изменения.";
 
 #[tauri::command]
 pub fn claude_local_extensions() -> CommandResult<ExtensionsPayload> {
@@ -253,7 +264,7 @@ pub fn claude_local_extension_enable(id: String, enabled: bool) -> CommandResult
     match claude_local::extensions::set_enabled(&id, enabled) {
         Ok(extensions) => {
             let name = extensions.iter().find(|item| item.id == id).map_or(id.as_str(), |item| item.name.as_str());
-            let message = format!("已{}「{name}」，{REFRESH_HINT}", if enabled { "启用" } else { "停用" });
+            let message = format!("Расширение «{name}» {}. {REFRESH_HINT}", if enabled { "включено" } else { "выключено" });
             ok(&message, ExtensionsPayload { extensions })
         }
         Err(error) => failed(&format!("{error:#}"), extensions_payload()),
@@ -267,20 +278,20 @@ pub async fn claude_local_extension_import(path: String) -> CommandResult<Extens
         Ok(Ok(imported)) => {
             let manifest = &imported.manifest;
             let message = match imported.replaced {
-                Some(old) => format!("已把「{}」从 {old} 更新到 {}。{REFRESH_HINT}", manifest.name, manifest.version),
-                None => format!("已导入「{}」{}，打开开关后{REFRESH_HINT}", manifest.name, manifest.version),
+                Some(old) => format!("Расширение «{}» обновлено с {old} до {}. {REFRESH_HINT}", manifest.name, manifest.version),
+                None => format!("Расширение «{}» {} импортировано. Включите его. {REFRESH_HINT}", manifest.name, manifest.version),
             };
             ok(&message, extensions_payload())
         }
-        Ok(Err(error)) => failed(&format!("导入失败：{error:#}"), extensions_payload()),
-        Err(error) => failed(&format!("导入失败：{error}"), extensions_payload()),
+        Ok(Err(error)) => failed(&format!("Ошибка импорта: {error:#}"), extensions_payload()),
+        Err(error) => failed(&format!("Ошибка импорта: {error}"), extensions_payload()),
     }
 }
 
 #[tauri::command]
 pub fn claude_local_extension_remove(id: String) -> CommandResult<ExtensionsPayload> {
     match claude_local::extensions::remove(&id) {
-        Ok(name) => ok(&format!("已删除「{name}」，{REFRESH_HINT}"), extensions_payload()),
+        Ok(name) => ok(&format!("Расширение «{name}» удалено. {REFRESH_HINT}"), extensions_payload()),
         Err(error) => failed(&format!("{error:#}"), extensions_payload()),
     }
 }
@@ -291,7 +302,7 @@ pub fn claude_local_extension_config(id: String, values: serde_json::Map<String,
     match claude_local::extensions::set_config(&id, &values) {
         Ok(extensions) => {
             let name = extensions.iter().find(|item| item.id == id).map_or(id.as_str(), |item| item.name.as_str());
-            ok(&format!("已保存「{name}」的设置，{REFRESH_HINT}"), ExtensionsPayload { extensions })
+            ok(&format!("Настройки расширения «{name}» сохранены. {REFRESH_HINT}"), ExtensionsPayload { extensions })
         }
         Err(error) => failed(&format!("{error:#}"), extensions_payload()),
     }
@@ -325,15 +336,15 @@ pub async fn claude_local_extension_install(entry: crate::market::MarketEntry) -
         Ok(imported) => {
             let manifest = &imported.manifest;
             let message = match imported.replaced {
-                Some(old) => format!("已把「{}」从 {old} 更新到 {}。{REFRESH_HINT}", manifest.name, manifest.version),
+                Some(old) => format!("Расширение «{}» обновлено с {old} до {}. {REFRESH_HINT}", manifest.name, manifest.version),
                 None => match claude_local::extensions::set_enabled(&manifest.id, true) {
-                    Ok(_) => format!("已安装并启用「{}」{}，{REFRESH_HINT}", manifest.name, manifest.version),
-                    Err(error) => format!("已安装「{}」，但没能启用：{error:#}", manifest.name),
+                    Ok(_) => format!("Расширение «{}» {} установлено и включено. {REFRESH_HINT}", manifest.name, manifest.version),
+                    Err(error) => format!("Расширение «{}» установлено. Ошибка включения: {error:#}", manifest.name),
                 },
             };
             ok(&message, extensions_payload())
         }
-        Err(error) => failed(&format!("安装「{}」失败：{error:#}", entry.name), extensions_payload()),
+        Err(error) => failed(&format!("Не удалось установить расширение «{}»: {error:#}", entry.name), extensions_payload()),
     }
 }
 
@@ -342,11 +353,11 @@ pub async fn claude_local_extension_install(entry: crate::market::MarketEntry) -
 pub fn claude_local_extension_open_page(url: String) -> CommandResult<Value> {
     let parsed = reqwest::Url::parse(&url);
     if !parsed.is_ok_and(|parsed| parsed.scheme() == "https" && parsed.host_str() == Some("github.com")) {
-        return failed("只能打开 GitHub 上的页面", json!({}));
+        return failed("Можно открыть только страницу GitHub", json!({}));
     }
     match std::process::Command::new(if cfg!(windows) { "explorer" } else { "/usr/bin/open" }).arg(&url).spawn() {
         Ok(_) => ok("", json!({})),
-        Err(error) => failed(&format!("打不开浏览器：{error}"), json!({})),
+        Err(error) => failed(&format!("Не удалось открыть браузер: {error}"), json!({})),
     }
 }
 
@@ -360,7 +371,7 @@ pub fn dictation_local_model_status() -> Value {
 #[tauri::command]
 pub async fn download_dictation_local_model() -> CommandResult<Value> {
     match claude_local::dictation::prepare_model().await {
-        Ok(state) => ok("本地 SenseVoice 模型下载并校验完成。", state),
+        Ok(state) => ok("Модель SenseVoice загружена и проверена.", state),
         Err(error) => failed(&error.message, json!({})),
     }
 }

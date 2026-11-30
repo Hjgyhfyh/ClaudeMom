@@ -3,11 +3,21 @@ import { ask, open } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Square, Star, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
-import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
+import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, type UpdateState } from "./updates";
 
 type Tab = "upstream" | "claude" | "extensions";
 type Notice = { text: string; tone: "ok" | "error" } | null;
 type ClaudeAction = "launch" | "stop" | "trust" | "untrust" | "trust_machine" | "prepare" | "sync_sessions";
+
+const actionConfirmation: Record<ClaudeAction, string> = {
+  launch: "Claude Desktop запущен через локальный сервис.",
+  stop: "Локальный сервис остановлен.",
+  trust: "Доверие к локальному сертификату подтверждено.",
+  untrust: "Доверие к локальному сертификату отозвано.",
+  trust_machine: "Доверие к системному сертификату подтверждено.",
+  prepare: "Локальные ресурсы подготовлены.",
+  sync_sessions: "Синхронизация сеансов завершена.",
+};
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
@@ -16,12 +26,13 @@ export function ClaudeMomApp() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<UpstreamProfile | null>(null);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [tab, setTab] = useState<Tab>("upstream");
   const pending = useRef(false);
 
-  const say = (text: string, tone: "ok" | "error" = "ok") => setNotice(text ? { text, tone } : null);
+  const say = useCallback((text: string, tone: "ok" | "error" = "ok") => setNotice(text ? { text, tone } : null), []);
   // 提示过一会儿自己消失：成功的 5 秒，出错的 12 秒。
   useEffect(() => {
     if (!notice) return;
@@ -29,35 +40,66 @@ export function ClaudeMomApp() {
     return () => clearTimeout(timer);
   }, [notice]);
   const [version, setVersion] = useState("");
+  const [updatesConfigured, setUpdatesConfigured] = useState(false);
   const [update, setUpdate] = useState<UpdateState>({ phase: "idle" });
 
-  // 启动时静默查一次更新：只在有新版本时提示，查不到（离线、限流）不打扰。
+  const updatePending = useRef(false);
+
   useEffect(() => {
     void currentVersion().then(setVersion);
-    const timer = setTimeout(() => {
-      void checkForUpdate().then((result) => {
-        if (result.phase === "available") setUpdate(result);
-      });
-    }, 5000);
-    return () => clearTimeout(timer);
+    void invoke<boolean>("claude_mom_updates_configured").then(setUpdatesConfigured).catch(() => undefined);
   }, []);
 
-  const runUpdateCheck = async () => {
+  const runUpdateCheck = useCallback(async (interactive = false) => {
+    if (updatePending.current) return;
+    updatePending.current = true;
     setUpdate({ phase: "checking" });
-    const result = await checkForUpdate();
-    setUpdate(result);
-    if (result.phase === "failed") say(`检查更新失败：${result.message}`, "error");
-  };
+    try {
+      const result = await checkForUpdate();
+      if (result.phase === "failed") throw new Error(result.message);
+      if (result.phase === "available") {
+        const { update: packageUpdate, version } = result;
+        setUpdate({ phase: "downloading", version, percent: null });
+        try {
+          await downloadUpdate(packageUpdate, (percent) => setUpdate({ phase: "downloading", version, percent }));
+        } catch (cause) {
+          await packageUpdate.close().catch(() => undefined);
+          throw cause;
+        }
+      }
+      setUpdate(result);
+    } catch (cause) {
+      const message = errorText(cause);
+      setUpdate({ phase: "failed", message });
+      if (interactive) say(`Не удалось загрузить обновление: ${message}`, "error");
+    } finally {
+      updatePending.current = false;
+    }
+  }, [say]);
+
+  useEffect(() => {
+    if (!updatesConfigured || !["idle", "latest", "failed"].includes(update.phase)) return;
+    const timer = setTimeout(() => void runUpdateCheck(), update.phase === "idle" ? 5_000 : 60 * 60_000);
+    return () => clearTimeout(timer);
+  }, [runUpdateCheck, update.phase, updatesConfigured]);
 
   const runInstall = async () => {
-    if (update.phase !== "available") return;
-    const { update: pending, version: target } = update;
-    setUpdate({ phase: "downloading", version: target, percent: null });
+    if (update.phase !== "available" || updatePending.current || pending.current || dirty || !status || statusError || status.claudeRunning || status.running) return;
+    const { update: packageUpdate, version: target } = update;
+    updatePending.current = true;
+    pending.current = true;
+    setBusy("install-update");
+    setUpdate({ phase: "installing", version: target });
     try {
-      await installUpdate(pending, (percent) => setUpdate({ phase: "downloading", version: target, percent }));
+      await installUpdate(packageUpdate);
     } catch (cause) {
+      await packageUpdate.close().catch(() => undefined);
       setUpdate({ phase: "failed", message: errorText(cause) });
-      say(`更新失败：${errorText(cause)}`, "error");
+      say(`Не удалось установить обновление: ${errorText(cause)}`, "error");
+    } finally {
+      updatePending.current = false;
+      pending.current = false;
+      setBusy(null);
     }
   };
 
@@ -73,10 +115,11 @@ export function ClaudeMomApp() {
   const refreshStatus = useCallback(async () => {
     try {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_status");
-      if (isOk(result)) setStatus(result);
-      else say(result.message, "error");
+      if (!isOk(result)) throw new Error(result.message);
+      setStatus(result);
+      setStatusError(null);
     } catch (cause) {
-      say(errorText(cause), "error");
+      setStatusError(errorText(cause));
     }
   }, []);
 
@@ -92,7 +135,7 @@ export function ClaudeMomApp() {
       }
       await refreshStatus();
     })();
-  }, [acceptBook, refreshStatus]);
+  }, [acceptBook, refreshStatus, say]);
 
   // Claude 开着或本地服务在跑时每 3 秒刷新一次状态；闲着不轮询（检测要查进程和证书）。
   useEffect(() => {
@@ -120,8 +163,9 @@ export function ClaudeMomApp() {
   const claudeAction = (action: ClaudeAction) =>
     run(action, async () => {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_action", { action });
-      if (isOk(result)) setStatus(result);
-      say(result.message, isOk(result) ? "ok" : "error");
+      if ("supported" in result) setStatus(result);
+      if (isOk(result)) say(actionConfirmation[action]);
+      else say(result.message, "error");
     });
 
   const configure = (patch: Partial<ClaudeConfig>) =>
@@ -194,7 +238,7 @@ export function ClaudeMomApp() {
       if (!isOk(result)) return say(result.message, "error");
       const ids = result.models.map((model) => model.id);
       setDraft((current) => {
-        if (!current) return current;
+        if (!current || current.id !== draft.id || current.baseUrl !== draft.baseUrl || current.apiKey !== draft.apiKey) return current;
         const model = current.model || ids[0] || "";
         const window = result.models.find((item) => item.id === model)?.contextWindow ?? current.contextWindow;
         const names = Object.fromEntries(result.models.filter((item) => item.displayName).map((item) => [item.id, item.displayName as string]));
@@ -203,7 +247,9 @@ export function ClaudeMomApp() {
       say(result.message);
     });
 
-  const state = claudeState(status, busy === "launch" || busy === "stop" ? busy : null);
+  const state = statusError ? { text: "Не удалось проверить состояние Claude", tone: "warn" }
+    : claudeState(status, busy === "launch" || busy === "stop" ? busy : null);
+  const installBlocked = Boolean(busy || dirty || !status || statusError || status.claudeRunning || status.running);
   const steps = setupSteps(status, active);
   const canLaunch = Boolean(status?.supported && status.nodeAvailable && (status.caTrusted || status.config.threePMode) && active && !profileProblem(active));
   const showStop = Boolean(status?.running || status?.localProcess);
@@ -211,10 +257,10 @@ export function ClaudeMomApp() {
   const upstreamList = (
     <div className="cm-sublist">
       <div className="cm-sublist-head">
-        <span>上游</span>
-        <span className="cm-field-hint">「使用中」的那组生效</span>
+        <span>Провайдеры</span>
+        <span className="cm-field-hint">Запросы идут через активного провайдера</span>
       </div>
-      <nav className="cm-list" aria-label="上游">
+      <nav className="cm-list" aria-label="Провайдеры">
         {book.profiles.map((profile) => (
           <button
             aria-current={profile.id === selectedId ? "true" : undefined}
@@ -222,7 +268,7 @@ export function ClaudeMomApp() {
             key={profile.id}
             onClick={() => select(profile.id)}
             onDoubleClick={() => void bookCall("activate", "claude_mom_set_active", { id: profile.id }, profile.id)}
-            title="双击设为当前"
+            title="Двойной щелчок делает провайдера активным"
             type="button"
           >
             <span className="cm-radio" data-on={profile.id === book.activeId || undefined} />
@@ -236,22 +282,22 @@ export function ClaudeMomApp() {
         {draft && !draft.id ? (
           <div className="cm-item" aria-current="true">
             <span className="cm-radio" />
-            <span className="cm-item-text"><span className="cm-item-name">新上游</span><span className="cm-item-sub">未保存</span></span>
+            <span className="cm-item-text"><span className="cm-item-name">Новый провайдер</span><span className="cm-item-sub">Не сохранено</span></span>
           </div>
         ) : null}
-        {!book.profiles.length && !draft ? <p className="cm-empty">还没有上游。手动添加，或从 cc-switch / Magpie / Codex++ 导入。</p> : null}
+        {!book.profiles.length && !draft ? <p className="cm-empty">Добавьте провайдера вручную или импортируйте его из cc-switch, Magpie или Codex++.</p> : null}
       </nav>
       <div className="cm-sublist-foot">
-        <button className="cm-btn cm-btn-quiet" onClick={addProfile} type="button"><Plus />添加</button>
+        <button className="cm-btn cm-btn-quiet" onClick={addProfile} type="button"><Plus />Добавить</button>
         <ImportMenu disabled={busy !== null} onPick={(source) => void bookCall("import", "claude_mom_import", { source }, selectedId)} />
       </div>
     </div>
   );
 
   const nav: { id: Tab; label: string; icon: ReactNode }[] = [
-    { id: "upstream", label: "上游", icon: <Server /> },
-    { id: "claude", label: "Claude 设置", icon: <SlidersHorizontal /> },
-    { id: "extensions", label: "扩展", icon: <Puzzle /> },
+    { id: "upstream", label: "Провайдеры", icon: <Server /> },
+    { id: "claude", label: "Настройки Claude", icon: <SlidersHorizontal /> },
+    { id: "extensions", label: "Расширения", icon: <Puzzle /> },
   ];
 
   return (
@@ -260,7 +306,7 @@ export function ClaudeMomApp() {
         <div className="cm-side-head" data-tauri-drag-region>
           <span className="cm-brand">ClaudeMom</span>
         </div>
-        <nav className="cm-nav" aria-label="页面">
+        <nav className="cm-nav" aria-label="Разделы">
           {nav.map((item) => (
             <button aria-current={tab === item.id ? "page" : undefined} className="cm-nav-item" key={item.id} onClick={() => setTab(item.id)} type="button">
               {item.icon}{item.label}
@@ -271,14 +317,16 @@ export function ClaudeMomApp() {
           <span>ClaudeMom {version}</span>
           {status?.version ? <span>Claude {status.version}</span> : null}
           {update.phase === "available" ? (
-            <button className="cm-update-chip" onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
+            <button className="cm-update-chip" disabled={installBlocked} onClick={() => void runInstall()} title={installBlocked ? "Для установки сохраните правки и завершите Claude" : undefined} type="button">Установить {update.version}</button>
           ) : update.phase === "downloading" ? (
-            <span className="cm-update-chip">正在更新{update.percent != null ? ` · ${update.percent}%` : "…"}</span>
-          ) : (
-            <button className="cm-link" disabled={update.phase === "checking"} onClick={() => void runUpdateCheck()} type="button">
-              {update.phase === "checking" ? "检查中…" : update.phase === "latest" ? "已是最新" : "检查更新"}
+            <span className="cm-update-chip">Загрузка обновления{update.percent != null ? ` · ${update.percent}%` : "…"}</span>
+          ) : update.phase === "installing" ? (
+            <span className="cm-update-chip">Установка {update.version}…</span>
+          ) : updatesConfigured ? (
+            <button className="cm-link" disabled={update.phase === "checking"} onClick={() => void runUpdateCheck(true)} type="button">
+              {update.phase === "checking" ? "Проверка…" : update.phase === "latest" ? "Установлена последняя версия" : "Проверить обновления"}
             </button>
-          )}
+          ) : null}
         </div>
       </aside>
 
@@ -288,35 +336,36 @@ export function ClaudeMomApp() {
           <div className="cm-toolbar-text" data-tauri-drag-region>
             <strong>{state.text}</strong>
             <span>
-              {!status?.supported && status ? "需要先安装官方 Claude Desktop" : active ? `当前上游：${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "还没有上游"}
+              {!status?.supported && status ? "Установите официальный Claude Desktop" : active ? `Активный провайдер: ${active.name} · ${active.model ? modelLabel(active, active.model) : "Модель не выбрана"}` : "Провайдеры не добавлены"}
             </span>
           </div>
           <div className="cm-toolbar-actions">
-            <button aria-label="重新检测" className="cm-icon" disabled={busy !== null} onClick={() => void run("detect", refreshStatus)} title="重新检测" type="button">
+            <button aria-label="Проверить снова" className="cm-icon" disabled={busy !== null} onClick={() => void run("detect", refreshStatus)} title="Проверить снова" type="button">
               <RefreshCw className={busy === "detect" ? "cm-spin" : undefined} />
             </button>
             {showStop ? (
-              <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />停止</button>
+              <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />Остановить</button>
             ) : null}
-            <button className="cm-btn cm-btn-primary" disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
-              {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}启动 Claude
+            <button className="cm-btn cm-btn-primary" disabled={busy !== null || Boolean(statusError) || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "Полностью завершите Claude перед запуском" : undefined} type="button">
+              {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}Запустить Claude
             </button>
           </div>
         </header>
 
-        {steps.length || status?.needsRestart || status?.warning ? (
+        {steps.length || statusError || status?.needsRestart || status?.warning ? (
           <div className="cm-banners">
+            {statusError ? <div className="cm-banner"><span>{statusError}</span></div> : null}
             {steps.map((step) => (
               <div className="cm-banner" key={step.id}>
                 <span>{step.text}</span>
                 {step.id === "trust" ? (
-                  <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void claudeAction("trust")} type="button"><ShieldCheck />信任证书</button>
+                  <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void claudeAction("trust")} type="button"><ShieldCheck />Доверять сертификату</button>
                 ) : step.id === "upstream" && !draft ? (
-                  <button className="cm-btn cm-btn-small" onClick={addProfile} type="button"><Plus />添加上游</button>
+                  <button className="cm-btn cm-btn-small" onClick={addProfile} type="button"><Plus />Добавить провайдера</button>
                 ) : null}
               </div>
             ))}
-            {status?.needsRestart ? <div className="cm-banner" data-tone="info"><span>设置变了：完全退出 Claude 后重新启动生效。</span></div> : null}
+            {status?.needsRestart ? <div className="cm-banner" data-tone="info"><span>Чтобы применить настройки, полностью завершите Claude и запустите его снова.</span></div> : null}
             {status?.warning && !steps.length ? <div className="cm-banner"><span>{status.warning}</span></div> : null}
           </div>
         ) : null}
@@ -344,8 +393,8 @@ export function ClaudeMomApp() {
                 />
               ) : (
                 <div className="cm-placeholder">
-                  <p>选一组上游，或者新建一组。</p>
-                  <button className="cm-btn" onClick={addProfile} type="button"><Plus />添加上游</button>
+                  <p>Выберите провайдера или добавьте нового.</p>
+                  <button className="cm-btn" onClick={addProfile} type="button"><Plus />Добавить провайдера</button>
                 </div>
               )}
             </section>
@@ -367,11 +416,11 @@ export function ClaudeMomApp() {
         )}
 
         <footer className="cm-status">
-          <span>{status?.port ? `本地服务 · 端口 ${status.port}` : "本地服务未运行"}</span>
+          <span>{status?.port ? `Локальный сервис · порт ${status.port}` : "Локальный сервис остановлен"}</span>
           {notice ? (
             <span className="cm-notice" data-tone={notice.tone} role={notice.tone === "error" ? "alert" : "status"}>
               {notice.text}
-              <button aria-label="关闭提示" onClick={() => setNotice(null)} type="button"><X /></button>
+              <button aria-label="Закрыть уведомление" onClick={() => setNotice(null)} type="button"><X /></button>
             </span>
           ) : null}
         </footer>
@@ -401,7 +450,7 @@ function ImportMenu({ disabled, onPick }: { disabled: boolean; onPick: (source: 
   return (
     <div className="cm-menu-anchor" ref={ref}>
       <button aria-expanded={open} className="cm-btn cm-btn-quiet" disabled={disabled} onClick={() => setOpen((value) => !value)} type="button">
-        <Download />导入<ChevronDown className="cm-chevron" />
+        <Download />Импорт<ChevronDown className="cm-chevron" />
       </button>
       {open ? (
         <div className="cm-menu" role="menu">
@@ -432,7 +481,7 @@ function PageHead({ title, hint, children }: { title: string; hint: string; chil
   return (
     <header className="cm-page-head">
       <div className="cm-grow">
-        <h2>{title}<span className="cm-tag">所有上游通用</span></h2>
+        <h2>{title}<span className="cm-tag">Для всех провайдеров</span></h2>
         <p className="cm-field-hint">{hint}</p>
       </div>
       {children}
@@ -469,12 +518,12 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
   return (
     <div className="cm-editor">
       <div className="cm-editor-head">
-        <input aria-label="名称" className="cm-title-input" onChange={(event) => set({ name: event.currentTarget.value })} placeholder={hostOf(draft.baseUrl) || "新上游"} value={draft.name} />
-        {active ? <span className="cm-tag" data-tone="ok"><Check />使用中</span> : null}
+        <input aria-label="Название" className="cm-title-input" onChange={(event) => set({ name: event.currentTarget.value })} placeholder={hostOf(draft.baseUrl) || "Новый провайдер"} value={draft.name} />
+        {active ? <span className="cm-tag" data-tone="ok"><Check />Активен</span> : null}
       </div>
 
       <section className="cm-card">
-        <div className="cm-card-label">连接</div>
+        <div className="cm-card-label">Подключение</div>
         {editConnection ? (
           <div className="cm-form">
             <Field label="Base URL">
@@ -482,66 +531,66 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
             </Field>
             <Field label="Key">
               <input autoComplete="off" onChange={(event) => set({ apiKey: event.currentTarget.value })} placeholder="sk-…" spellCheck={false} type={showKey ? "text" : "password"} value={draft.apiKey} />
-              <button aria-label={showKey ? "隐藏 Key" : "显示 Key"} className="cm-icon" onClick={() => setShowKey((value) => !value)} type="button">{showKey ? <EyeOff /> : <Eye />}</button>
+              <button aria-label={showKey ? "Скрыть ключ" : "Показать ключ"} className="cm-icon" onClick={() => setShowKey((value) => !value)} type="button">{showKey ? <EyeOff /> : <Eye />}</button>
             </Field>
           </div>
         ) : (
           <div className="cm-card-line">
             <span className="cm-mono cm-ellipsis" title={draft.baseUrl}>{draft.baseUrl}</span>
-            {draft.source !== "manual" ? <span className="cm-tag">来自 {SOURCE_LABELS[draft.source] ?? draft.source}</span> : null}
-            <button className="cm-link" onClick={() => setEditConnection(true)} type="button">修改</button>
+            {draft.source !== "manual" ? <span className="cm-tag">Источник: {SOURCE_LABELS[draft.source] ?? draft.source}</span> : null}
+            <button className="cm-link" onClick={() => setEditConnection(true)} type="button">Изменить</button>
           </div>
         )}
       </section>
 
       <section className="cm-card">
-        <div className="cm-card-label">模型</div>
+        <div className="cm-card-label">Модель</div>
         <div className="cm-card-line">
           {options.length ? (
-            <select aria-label="默认模型" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} value={draft.model}>
-              {!draft.model ? <option value="">选一个默认模型</option> : null}
+            <select aria-label="Модель по умолчанию" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} value={draft.model}>
+              {!draft.model ? <option value="">Выберите модель по умолчанию</option> : null}
               {options.map((model) => <option key={model} value={model}>{modelLabel(draft, model)}</option>)}
             </select>
           ) : (
-            <input aria-label="默认模型" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} placeholder="先拉取模型，或直接填模型名" spellCheck={false} value={draft.model} />
+            <input aria-label="Модель по умолчанию" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} placeholder="Загрузите список или введите имя модели" spellCheck={false} value={draft.model} />
           )}
-          <button aria-label="拉取模型" className="cm-icon" disabled={busy !== null || !draft.baseUrl.trim()} onClick={onFetchModels} title="从上游拉取模型列表" type="button">
+          <button aria-label="Загрузить модели" className="cm-icon" disabled={busy !== null || !draft.baseUrl.trim()} onClick={onFetchModels} title="Загрузить список моделей у провайдера" type="button">
             {busy === "models" ? <Loader2 className="cm-spin" /> : <RefreshCw />}
           </button>
         </div>
-        {draft.models.length > 1 ? <p className="cm-field-hint">在 Claude 里还能切换另外 {draft.models.length - 1} 个模型。</p> : null}
+        {draft.models.length > 1 ? <p className="cm-field-hint">Дополнительных моделей в Claude: {draft.models.length - 1}.</p> : null}
       </section>
 
       <details className="cm-more">
-        <summary>高级</summary>
+        <summary>Дополнительно</summary>
         <div className="cm-form">
-          <Field hint="标题生成等小任务用，留空同默认模型" label="快速模型">
+          <Field hint="Для генерации заголовков и других коротких задач. Пустое поле оставляет модель по умолчанию." label="Быстрая модель">
             <select onChange={(event) => set({ smallModel: event.currentTarget.value })} value={draft.smallModel}>
-              <option value="">同默认模型</option>
+              <option value="">Как модель по умолчанию</option>
               {options.map((model) => <option key={model} value={model}>{modelLabel(draft, model)}</option>)}
             </select>
           </Field>
-          <Field label="上下文窗口">
+          <Field label="Окно контекста">
             <select onChange={(event) => set({ contextWindow: event.currentTarget.value === "" ? null : Number(event.currentTarget.value) })} value={draft.contextWindow == null ? "" : String(draft.contextWindow)}>
               {WINDOW_PRESETS.map((item) => <option key={item.label} value={item.value == null ? "" : String(item.value)}>{item.label}</option>)}
               {!preset && draft.contextWindow ? <option value={String(draft.contextWindow)}>{formatWindow(draft.contextWindow)}</option> : null}
             </select>
           </Field>
           <div className="cm-field">
-            <span className="cm-field-label">可选模型</span>
+            <span className="cm-field-label">Доступные модели</span>
             <div className="cm-chips">
               {draft.models.map((model) => (
                 <span className="cm-chip" data-primary={model === draft.model || undefined} key={model}>
-                  <button onClick={() => set({ model })} title={`${model}（点一下设为默认）`} type="button">{modelLabel(draft, model)}</button>
-                  <button aria-label={`移除 ${model}`} onClick={() => set({ models: draft.models.filter((item) => item !== model), model: draft.model === model ? "" : draft.model })} type="button"><X /></button>
+                  <button onClick={() => set({ model })} title={`${model} — использовать по умолчанию`} type="button">{modelLabel(draft, model)}</button>
+                  <button aria-label={`Убрать ${model}`} onClick={() => set({ models: draft.models.filter((item) => item !== model), model: draft.model === model ? "" : draft.model })} type="button"><X /></button>
                 </span>
               ))}
               <input
-                aria-label="添加模型"
+                aria-label="Добавить модель"
                 className="cm-chip-input"
                 onChange={(event) => setNewModel(event.currentTarget.value)}
                 onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addModel(); } }}
-                placeholder="添加模型，回车"
+                placeholder="Введите имя модели и нажмите Enter"
                 spellCheck={false}
                 value={newModel}
               />
@@ -549,7 +598,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
           </div>
           {draft.id ? (
             <div className="cm-row-actions">
-              <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={onDelete} type="button"><Trash2 />删除这组上游</button>
+              <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={onDelete} type="button"><Trash2 />Удалить провайдера</button>
             </div>
           ) : null}
         </div>
@@ -558,10 +607,10 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
       {dirty || (draft.id && !active) ? (
         <div className="cm-editor-foot">
           <span className="cm-spacer" />
-          {dirty ? <button className="cm-btn cm-btn-quiet" disabled={busy !== null} onClick={onDiscard} type="button">放弃修改</button> : null}
-          {!dirty && draft.id && !active ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={onActivate} type="button">使用这组</button> : null}
-          {dirty ? <button className="cm-btn" disabled={busy !== null} onClick={() => onSave(false)} type="button">保存</button> : null}
-          {dirty ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={() => onSave(true)} type="button">保存并使用</button> : null}
+          {dirty ? <button className="cm-btn cm-btn-quiet" disabled={busy !== null} onClick={onDiscard} type="button">Отменить изменения</button> : null}
+          {!dirty && draft.id && !active ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={onActivate} type="button">Активировать</button> : null}
+          {dirty ? <button className="cm-btn" disabled={busy !== null} onClick={() => onSave(false)} type="button">Сохранить</button> : null}
+          {dirty ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={() => onSave(true)} type="button">Сохранить и активировать</button> : null}
         </div>
       ) : null}
     </div>
@@ -630,13 +679,13 @@ function ExtensionConfig({ item, busy, onSave, onNotice }: {
       {item.configSchema.map((field) => {
         const hint = [
           localizedText(field.description),
-          field.secret ? "只交给这个拓展的后台，不会出现在 Claude 页面里。" : "",
-          field.type === "array" ? "按 JSON 数组填写。" : field.type === "object" ? "按 JSON 对象填写。" : "",
+          field.secret ? "Значение доступно только фоновому процессу расширения." : "",
+          field.type === "array" ? "Введите JSON-массив." : field.type === "object" ? "Введите JSON-объект." : "",
         ].filter(Boolean).join(" ");
         return <Field hint={hint || undefined} key={field.key} label={localizedText(field.title) || field.key}>{control(field)}</Field>;
       })}
       <div className="cm-row-actions">
-        <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy} onClick={save} type="button">保存设置</button>
+        <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy} onClick={save} type="button">Сохранить настройки</button>
       </div>
     </div>
   );
@@ -692,8 +741,8 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
     const path = await open({
       directory: false,
       multiple: false,
-      title: "选择扩展包的 .zip，或扩展文件夹里的 manifest.json / codexpp.json",
-      filters: [{ name: "扩展包", extensions: ["zip", "json"] }],
+      title: "Выберите архив .zip либо файл manifest.json или codexpp.json",
+      filters: [{ name: "Пакет расширения", extensions: ["zip", "json"] }],
     });
     if (typeof path === "string") await call("import", "claude_local_extension_import", { path });
   };
@@ -702,8 +751,8 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
     // 带后台的拓展包：启用前说清楚它会在本机运行什么。
     if (enabled && item.capabilities.includes("backend")) {
       const yes = await ask(
-        `「${item.name}」带后台进程：启用后，Claude 页面用到它时会以你的身份在本机运行包里的 Node 脚本，它能读写文件、联网。\n\n只启用自己写的或信得过的拓展。确定启用？`,
-        { title: "启用带后台的拓展", kind: "warning", okLabel: "启用", cancelLabel: "取消" },
+        `Расширение «${item.name}» запускает локальные сценарии Node.js с вашими правами. Они могут читать и записывать файлы и обращаться к сети.\n\nВключайте только расширения, которым доверяете. Включить?`,
+        { title: "Включить расширение с фоновым процессом", kind: "warning", okLabel: "Включить", cancelLabel: "Отмена" },
       );
       if (!yes) return;
     }
@@ -711,15 +760,15 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
   };
 
   const remove = async (item: ExtensionInfo) => {
-    const yes = await ask(`删除「${item.name}」？扩展文件夹会一起删掉。`, { title: "删除扩展", kind: "warning", okLabel: "删除", cancelLabel: "取消" });
+    const yes = await ask(`Удалить «${item.name}» вместе с папкой расширения?`, { title: "Удалить расширение", kind: "warning", okLabel: "Удалить", cancelLabel: "Отмена" });
     if (yes) await call(`remove:${item.id}`, "claude_local_extension_remove", { id: item.id });
   };
 
   const install = async (entry: MarketEntry, update: boolean) => {
     if (entry.source === "community" && !update) {
       const yes = await ask(
-        `「${entry.name}」来自 ${entry.repo}，没有经过官方审核。\n\n扩展运行在 Claude 页面里，能读到页面上的一切，包括对话内容。确定安装？`,
-        { title: "安装社区扩展", kind: "warning", okLabel: "安装", cancelLabel: "取消" },
+        `Расширение «${entry.name}» из ${entry.repo} не прошло официальную проверку.\n\nОно может читать содержимое страницы Claude, включая разговоры. Установить?`,
+        { title: "Установить расширение сообщества", kind: "warning", okLabel: "Установить", cancelLabel: "Отмена" },
       );
       if (!yes) return;
     }
@@ -745,27 +794,27 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
 
   return (
     <div className="cm-settings">
-      <PageHead hint="注入 Claude 页面的脚本、样式和 Codex++ 拓展包。开关、安装、删除、改设置后刷新 Claude 页面（Cmd/Ctrl+R）生效。" title="扩展">
-        <button className="cm-btn" disabled={busy !== null} onClick={() => void call("open", "claude_local_extension_open_folder")} type="button"><FolderOpen />打开文件夹</button>
+      <PageHead hint="Сценарии, стили и пакеты Codex++ для Claude. После изменений обновите страницу Claude (Cmd/Ctrl+R)." title="Расширения">
+        <button className="cm-btn" disabled={busy !== null} onClick={() => void call("open", "claude_local_extension_open_folder")} type="button"><FolderOpen />Открыть папку</button>
         <button className="cm-btn" disabled={busy !== null} onClick={() => void importPackage()} type="button">
-          {busy === "import" ? <Loader2 className="cm-spin" /> : <PackagePlus />}导入扩展包
+          {busy === "import" ? <Loader2 className="cm-spin" /> : <PackagePlus />}Импортировать расширение
         </button>
       </PageHead>
-      {threePMode ? <p className="cm-warn-text">当前是本机版界面：它不经本地服务，扩展不会生效。换回录制版界面后可用。</p> : null}
+      {threePMode ? <p className="cm-warn-text">Расширения доступны в режиме сохранённой версии интерфейса Claude.</p> : null}
       <div className="cm-card-line">
         <div className="cm-seg" role="tablist">
           <button aria-selected={view === "installed"} onClick={() => setView("installed")} role="tab" type="button">
-            已安装<span className="cm-seg-count">{items.length}</span>
+            Установлено<span className="cm-seg-count">{items.length}</span>
           </button>
           <button aria-selected={view === "market"} onClick={() => setView("market")} role="tab" type="button">
-            市场{updates.size ? <span className="cm-seg-count" data-tone="accent">{updates.size} 个更新</span> : null}
+            Каталог{updates.size ? <span className="cm-seg-count" data-tone="accent">Обновлений: {updates.size}</span> : null}
           </button>
         </div>
         <span className="cm-spacer" />
         {view === "market" ? (
           <>
-            <input aria-label="搜索扩展" className="cm-search" onChange={(event) => setQuery(event.currentTarget.value)} placeholder="搜索名称、作者、说明" value={query} />
-            <button aria-label="刷新市场" className="cm-icon" disabled={busy !== null} onClick={() => { setMarket(null); void loadMarket(); }} title="刷新市场" type="button">
+            <input aria-label="Поиск расширений" className="cm-search" onChange={(event) => setQuery(event.currentTarget.value)} placeholder="Название, автор или описание" value={query} />
+            <button aria-label="Обновить каталог" className="cm-icon" disabled={busy !== null} onClick={() => { setMarket(null); void loadMarket(); }} title="Обновить каталог" type="button">
               <RefreshCw className={market === null && !marketError ? "cm-spin" : undefined} />
             </button>
           </>
@@ -774,7 +823,7 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
 
       {view === "installed" ? (
         <>
-          <p className="cm-field-hint">扩展在官方脚本之前运行，能读到页面里的一切（包括对话内容）。只装自己写的或信得过的。</p>
+          <p className="cm-field-hint">Расширения могут читать содержимое страницы Claude, включая разговоры. Устанавливайте только пакеты, которым доверяете.</p>
           {items.map((item) => {
             const update = updates.get(item.id);
             const running = extensionRuntimeNote(item);
@@ -785,13 +834,13 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                     <span className="cm-card-line">
                       <strong className="cm-ext-name">{item.name}</strong>
                       {item.version ? <span className="cm-tag cm-mono">v{item.version}</span> : null}
-                      {item.builtin ? <span className="cm-tag">内置</span> : null}
-                      {item.format === "codexpp" ? <span className="cm-tag">拓展包</span> : null}
-                      {item.capabilities.includes("backend") ? <span className="cm-tag">带后台</span> : null}
+                      {item.builtin ? <span className="cm-tag">Встроено</span> : null}
+                      {item.format === "codexpp" ? <span className="cm-tag">Пакет Codex++</span> : null}
+                      {item.capabilities.includes("backend") ? <span className="cm-tag">Фоновый процесс</span> : null}
                     </span>
                     {item.error
-                      ? <span className="cm-warn-text cm-ext-desc">清单有问题：{item.error}</span>
-                      : <span className="cm-field-hint cm-ext-desc">{item.description || "没有说明"}</span>}
+                      ? <span className="cm-warn-text cm-ext-desc">Ошибка в манифесте: {item.error}</span>
+                      : <span className="cm-field-hint cm-ext-desc">{item.description || "Нет описания"}</span>}
                     {running ? <span className="cm-ext-note" data-tone={running.tone}>{running.text}</span> : null}
                     {item.notes.map((note) => <span className="cm-ext-note" data-tone="muted" key={note}>{note}</span>)}
                   </span>
@@ -813,15 +862,15 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                       className="cm-btn cm-btn-small"
                       onClick={() => setConfigOpen(configOpen === item.id ? null : item.id)}
                       type="button"
-                    ><SlidersHorizontal />设置</button>
+                    ><SlidersHorizontal />Настройки</button>
                   ) : null}
                   {update ? (
                     <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => void install(update, true)} type="button">
-                      {busy === `install:${item.id}` ? <Loader2 className="cm-spin" /> : <Download />}更新到 {update.version}
+                      {busy === `install:${item.id}` ? <Loader2 className="cm-spin" /> : <Download />}Обновить до {update.version}
                     </button>
                   ) : null}
                   {item.builtin ? null : (
-                    <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => void remove(item)} type="button"><Trash2 />删除</button>
+                    <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => void remove(item)} type="button"><Trash2 />Удалить</button>
                   )}
                 </div>
                 {configOpen === item.id && item.configSchema.length ? (
@@ -836,10 +885,10 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
             );
           })}
           <p className="cm-field-hint">
-            扩展包是一个文件夹：manifest.json 写 id、name、version、author、description，以及要注入的 scripts（.js）和 styles（.css）。可以直接导入文件夹里的 manifest.json，或把文件夹打成 .zip 导入。
+            Укажите id, name, version, author, description, scripts (.js) и styles (.css) в manifest.json. Импортируйте этот файл или архив .zip со всей папкой.
           </p>
           <p className="cm-field-hint">
-            也可以导入 Codex++ 的拓展包（文件夹里是 codexpp.json）：页面部分写在 claudeDesktop 的 renderer、styles、methods 里，脚本里能用 codexPlus 接口、读配置、调自己的后台。包里只对 Codex 生效的部分在这里不运行。
+            Также поддерживаются пакеты Codex++ с файлом codexpp.json. Для страницы Claude используйте renderer, styles и methods в claudeDesktop. Из сценария доступны API codexPlus, настройки и фоновый процесс пакета.
           </p>
         </>
       ) : (
@@ -847,12 +896,12 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
           {marketError ? (
             <div className="cm-card">
               <span className="cm-warn-text">{marketError}</span>
-              <div className="cm-row-actions"><button className="cm-btn cm-btn-small" onClick={() => void loadMarket()} type="button"><RefreshCw />重试</button></div>
+              <div className="cm-row-actions"><button className="cm-btn cm-btn-small" onClick={() => void loadMarket()} type="button"><RefreshCw />Повторить</button></div>
             </div>
           ) : market === null ? (
             <div className="cm-placeholder cm-market-loading"><Loader2 className="cm-spin" /></div>
           ) : !shown.length ? (
-            <p className="cm-field-hint">{needle ? "没有找到匹配的扩展。" : "市场里还没有扩展。"}</p>
+            <p className="cm-field-hint">{needle ? "Расширения не найдены." : "Каталог пока пуст."}</p>
           ) : (
             shown.map((entry) => {
               const local = installed.get(entry.id);
@@ -863,25 +912,25 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                     <strong className="cm-ext-name">{entry.name}</strong>
                     <span className="cm-tag cm-mono">v{entry.version}</span>
                     {entry.source === "official"
-                      ? <span className="cm-tag" data-tone="ok"><ShieldCheck />官方审核</span>
-                      : <span className="cm-tag">社区</span>}
+                      ? <span className="cm-tag" data-tone="ok"><ShieldCheck />Проверено</span>
+                      : <span className="cm-tag">Сообщество</span>}
                     {entry.source === "community" && entry.stars ? <span className="cm-field-hint"><Star className="cm-star" />{entry.stars}</span> : null}
                     <span className="cm-spacer" />
                     {local?.builtin ? (
-                      <span className="cm-tag">已内置</span>
+                      <span className="cm-tag">Встроено</span>
                     ) : updates.has(entry.id) ? (
                       <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => void install(entry, true)} type="button">
-                        {busy === label ? <Loader2 className="cm-spin" /> : <Download />}更新到 {entry.version}
+                        {busy === label ? <Loader2 className="cm-spin" /> : <Download />}Обновить до {entry.version}
                       </button>
                     ) : local ? (
-                      <span className="cm-tag" data-tone="ok"><Check />已安装</span>
+                      <span className="cm-tag" data-tone="ok"><Check />Установлено</span>
                     ) : (
                       <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => void install(entry, false)} type="button">
-                        {busy === label ? <Loader2 className="cm-spin" /> : <Download />}安装
+                        {busy === label ? <Loader2 className="cm-spin" /> : <Download />}Установить
                       </button>
                     )}
                   </div>
-                  <span className="cm-field-hint cm-ext-desc">{entry.description || "没有说明"}</span>
+                  <span className="cm-field-hint cm-ext-desc">{entry.description || "Нет описания"}</span>
                   <div className="cm-card-line cm-field-hint">
                     <span className="cm-mono">{entry.id}</span>
                     {entry.author ? <span>· {entry.author}</span> : null}
@@ -893,8 +942,8 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
             })
           )}
           <p className="cm-field-hint">
-            「官方审核」的扩展收在 claude-mom-extensions 仓库里，合并前看过代码；「社区」扩展来自作者自己的仓库，没人审核过。
-            想上架自己的扩展？<button className="cm-link" onClick={() => openPage(MARKET_REPO_URL)} type="button">看看怎么做</button>
+            Проверенные расширения публикуются в репозитории claude-mom-extensions. Пакеты сообщества размещены в репозиториях авторов.
+            Хотите опубликовать расширение? <button className="cm-link" onClick={() => openPage(MARKET_REPO_URL)} type="button">Инструкция</button>
           </p>
         </>
       )}
@@ -935,10 +984,10 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   return (
     <div className="cm-row-actions cm-voice-model">
       <span className="cm-field-hint">
-        {state.modelReady ? "本地语音模型（SenseVoice）已就绪。" : downloading ? `正在下载本地语音模型… ${percent}%` : "需要先下载本地语音模型（SenseVoice，约 230MB）。"}
+        {state.modelReady ? "Локальная модель распознавания речи SenseVoice готова." : downloading ? `Загрузка модели распознавания речи… ${percent}%` : "Загрузите модель распознавания речи SenseVoice (около 230 МБ)."}
         {error ? ` ${error}` : ""}
       </span>
-      {!state.modelReady && !downloading ? <button className="cm-btn cm-btn-small" onClick={() => void download()} type="button"><Download />下载模型</button> : null}
+      {!state.modelReady && !downloading ? <button className="cm-btn cm-btn-small" onClick={() => void download()} type="button"><Download />Загрузить модель</button> : null}
       {downloading ? <Loader2 className="cm-spin" /> : null}
     </div>
   );
@@ -969,81 +1018,81 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice }: {
   );
   return (
     <div className="cm-settings">
-      <PageHead hint="Claude 桌面版的界面、语音、会话等。切换上游不会改动这里。" title="Claude 设置" />
+      <PageHead hint="Интерфейс, голосовой ввод и сеансы Claude Desktop. Настройки действуют для всех провайдеров." title="Настройки Claude" />
       <section className="cm-card">
         <Field
           hint={config.threePMode
-            ? "Claude 安装包自带的新界面（Claude 的第三方模式）：随 Claude 更新，对话、Cowork、Code 由 Claude 直接调本地服务转给上游。没有账号相关的功能，不用信任证书，目前只有英文"
-            : "按 claude.ai 录制的界面，模拟一个 claude.ai 账号：功能最全，有中文"}
-          label="界面"
+            ? "Интерфейс из установленного Claude. Запросы к моделям идут через локальный шлюз. Возможности аккаунта ограничены, сертификат не требуется."
+            : "Сохранённая версия интерфейса claude.ai с поддержкой русской локали."}
+          label="Интерфейс"
         >
           <select disabled={disabled} onChange={(event) => onConfigure({ threePMode: event.currentTarget.value === "local" })} value={config.threePMode ? "local" : "recorded"}>
-            <option value="recorded">录制版（默认）</option>
-            <option value="local">本机版（第三方模式）</option>
+            <option value="recorded">Сохранённая версия (по умолчанию)</option>
+            <option value="local">Встроенный интерфейс (режим стороннего провайдера)</option>
           </select>
         </Field>
         {!config.threePMode && (status.templates?.length ?? 0) > 1 ? (
-          <Field hint="录制时的 claude.ai 版本（接口数据 + 页面外壳）。新版本功能新；新版本有问题时可以换回旧的。前端代码按所选版本从 Anthropic 下载" label="版本">
+          <Field hint="Выберите сборку claude.ai. При сбоях можно переключиться на предыдущую. Ресурсы выбранной сборки загружаются с сервера Anthropic." label="Версия">
             <select
               disabled={disabled}
               onChange={(event) => onConfigure({ template: event.currentTarget.value })}
               value={status.templates?.some((template) => template.build === config.template) ? config.template : ""}
             >
-              <option value="">最新（{templateLabel(status.templates![0])}）</option>
+              <option value="">Последняя ({templateLabel(status.templates![0])})</option>
               {status.templates!.map((template) => <option key={template.build} value={template.build}>{templateLabel(template)}</option>)}
             </select>
           </Field>
         ) : null}
         {config.threePMode ? null : (
-          <Toggle checked={config.hubHome ?? true} detail="Claude 正在小范围试验的主页布局：对话和 Cowork 合在一个输入框里，没有「对话 | Cowork」切换。默认开；关掉改用有切换的经典主页" disabled={disabled} label="合并式主页（实验）" onChange={(next) => onConfigure({ hubHome: next })} />
+          <Toggle checked={config.hubHome ?? true} detail="Чат и Cowork используют общее поле ввода. Выключите настройку, чтобы вернуть переключатель классической главной страницы." disabled={disabled} label="Общая главная страница (эксперимент)" onChange={(next) => onConfigure({ hubHome: next })} />
         )}
         <Toggle
           checked={config.localization}
-          detail={config.threePMode ? "本机版不支持：这套界面只读 Claude 安装包里自带的语言包，里面没有中文（菜单等桌面部分跟随系统语言）" : undefined}
+          detail={config.threePMode ? "Во встроенном интерфейсе доступны языки из установленного Claude. Язык системных меню определяется ОС." : undefined}
           disabled={disabled || config.threePMode}
-          label="界面汉化"
+          label="Русский язык интерфейса"
           onChange={(next) => onConfigure({ localization: next })}
         />
         <Toggle
           checked={config.voiceInput}
           detail={config.threePMode
-            ? "本机版暂不支持：第三方模式下的听写只对接 Claude 的网关单点登录（SSO），本地服务还没实现"
-            : "Claude 输入框里的麦克风，用本机 SenseVoice 转写，音频不出本机。改完重新启动 Claude 生效。"}
+            ? "Во встроенном интерфейсе голосовой ввод требует единого входа (SSO) шлюза Claude."
+            : "Микрофон в Claude распознаёт речь локально с помощью SenseVoice. Для применения перезапустите Claude."}
           disabled={disabled || config.threePMode}
-          label="语音输入"
+          label="Голосовой ввод"
           onChange={onVoice}
         />
         {config.voiceInput && !config.threePMode && !status.dictationReady ? <VoiceModel onReady={() => onAction("prepare")} /> : null}
         <Toggle
           checked={config.importCliSessions ?? true}
-          detail="启动 Claude 前，把终端、BaoCode 等命令行里建的会话加进左侧列表（已在列表里的、删过的不会重复加）。"
+          detail="Перед запуском Claude добавляет сеансы командной строки на боковую панель. Удалённые и уже добавленные сеансы пропускаются."
           disabled={disabled}
-          label="显示命令行会话"
+          label="Показывать сеансы командной строки"
           onChange={(next) => onConfigure({ importCliSessions: next })}
         />
       </section>
 
       <details className="cm-more">
-        <summary>会话</summary>
+        <summary>Сеансы</summary>
         <Toggle
           checked={config.codeShareHome ?? true}
-          detail="开：Code 页签和命令行共用 ~/.claude（会话、MCP、插件是同一份；~/.claude/settings.json 里的接口地址会优先）。关：用独立目录，请求走这里选的上游。"
+          detail="При включении вкладка Code делит сеансы, MCP и плагины с командной строкой. Адрес из ~/.claude/settings.json имеет приоритет. При выключении используется отдельная папка и выбранный здесь провайдер."
           disabled={disabled}
-          label="和命令行共用 ~/.claude"
+          label="Использовать общую папку ~/.claude"
           onChange={(next) => onConfigure({ codeShareHome: next })}
         />
-        <Toggle checked={config.sessionSync === true} detail="启动前同步 3p 模式与完整功能模式的 Code 会话" disabled={disabled} label="同步 3p 模式的会话" onChange={(next) => onConfigure({ sessionSync: next })} />
+        <Toggle checked={config.sessionSync === true} detail="Синхронизировать сеансы Code между режимами перед запуском" disabled={disabled} label="Синхронизация сеансов стороннего режима" onChange={(next) => onConfigure({ sessionSync: next })} />
         <div className="cm-row-actions">
-          <button className="cm-btn cm-btn-small" disabled={disabled || status.claudeRunning} onClick={() => onAction("sync_sessions")} type="button">立即同步</button>
+          <button className="cm-btn cm-btn-small" disabled={disabled || status.claudeRunning} onClick={() => onAction("sync_sessions")} type="button">Синхронизировать</button>
         </div>
       </details>
 
       <details className="cm-more">
-        <summary>账号显示</summary>
-        <p className="cm-field-hint">只改 Claude 里显示的信息，下次启动生效。</p>
-        {text("displayName", "Local User", "用户名")}
-        {text("email", "local@claude.local", "邮箱", "email")}
-        <Field label="套餐">
+        <summary>Отображение аккаунта</summary>
+        <p className="cm-field-hint">Данные отображаются в Claude после перезапуска.</p>
+        {text("displayName", "Local User", "Имя пользователя")}
+        {text("email", "local@claude.local", "Электронная почта", "email")}
+        <Field label="Тариф">
           <select disabled={disabled} onChange={(event) => onConfigure({ plan: event.currentTarget.value })} value={config.plan || "ultra"}>
             {["free", "pro", "max", "ultra"].map((plan) => <option key={plan} value={plan}>{plan[0].toUpperCase() + plan.slice(1)}</option>)}
           </select>
@@ -1051,24 +1100,24 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice }: {
       </details>
 
       <details className="cm-more">
-        <summary>高级</summary>
-        <Toggle checked={config.cowork ?? true} detail="关掉后按 Claude 自己的开关，新版 Claude 通常只剩 Chat / Code。系统条件（Windows 需商店版、虚拟化可用）仍由 Claude 检查" disabled={disabled} label="Cowork" onChange={(next) => onConfigure({ cowork: next })} />
+        <summary>Дополнительно</summary>
+        <Toggle checked={config.cowork ?? true} detail="При выключении доступность определяется настройками Claude. На Windows для Cowork нужны версия из магазина и виртуализация." disabled={disabled} label="Cowork" onChange={(next) => onConfigure({ cowork: next })} />
         {(config.cowork ?? true) && status.caMachineSupported && !status.caMachineTrusted ? (
-          <div className="cm-row-actions" title="Cowork 虚拟机服务以 LocalSystem 运行，只读取本机根证书。">
-            <span className="cm-field-hint cm-grow">Cowork 虚拟机需要系统级根证书（需管理员授权）。</span>
-            <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust_machine")} type="button"><ShieldCheck />安装系统证书</button>
+          <div className="cm-row-actions" title="Сервис виртуальной машины Cowork работает от имени LocalSystem и читает системные корневые сертификаты.">
+            <span className="cm-field-hint cm-grow">Для виртуальной машины Cowork требуется системный корневой сертификат и разрешение администратора.</span>
+            <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust_machine")} type="button"><ShieldCheck />Установить системный сертификат</button>
           </div>
         ) : null}
-        <Toggle checked={config.hideUnroutedModels ?? true} detail="Claude 自带的 Opus / Sonnet 等条目会被换成默认模型" disabled={disabled} label="只显示上游的模型" onChange={(next) => onConfigure({ hideUnroutedModels: next })} />
-        <Toggle checked={config.computerUse} detail="需要系统的 Spotlight 正常工作，否则 Claude 会卡住" disabled={disabled} label="电脑控制" onChange={(next) => onConfigure({ computerUse: next })} />
-        <Toggle checked={config.backgroundMode} disabled={disabled} label="后台模式" onChange={(next) => onConfigure(next ? { backgroundMode: true } : { backgroundMode: false, forceBackgroundMode: false })} />
-        <Toggle checked={config.forceBackgroundMode ?? false} detail="Claude 在较新的 macOS 上会提示「暂不支持后台模式」；打开后不再限制系统版本，未经 Claude 验证，可能不稳定" disabled={disabled} label="新系统也开后台模式" onChange={(next) => onConfigure({ forceBackgroundMode: next })} />
-        <div className="cm-row-actions" title="本地服务用它接管 Claude 的请求，只在本机有效。">
-          <span className="cm-field-hint cm-grow">本地证书：{status.caTrusted ? "已信任" : status.caReady ? "未信任" : "未准备"}</span>
-          {!status.caReady ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("prepare")} type="button">准备</button> : null}
+        <Toggle checked={config.hideUnroutedModels ?? true} detail="Встроенные варианты Opus, Sonnet и другие будут заменены моделью по умолчанию." disabled={disabled} label="Показывать только модели провайдера" onChange={(next) => onConfigure({ hideUnroutedModels: next })} />
+        <Toggle checked={config.computerUse} detail="На macOS для этой функции требуется работающий Spotlight." disabled={disabled} label="Управление компьютером" onChange={(next) => onConfigure({ computerUse: next })} />
+        <Toggle checked={config.backgroundMode} disabled={disabled} label="Фоновый режим" onChange={(next) => onConfigure(next ? { backgroundMode: true } : { backgroundMode: false, forceBackgroundMode: false })} />
+        <Toggle checked={config.forceBackgroundMode ?? false} detail="Новые версии macOS могут быть несовместимы с фоновым режимом Claude." disabled={disabled} label="Фоновый режим на новых версиях macOS" onChange={(next) => onConfigure({ forceBackgroundMode: next })} />
+        <div className="cm-row-actions" title="Локальный сервис использует этот сертификат для обработки запросов Claude.">
+          <span className="cm-field-hint cm-grow">Локальный сертификат: {status.caTrusted ? "доверенный" : status.caReady ? "нет доверия" : "не создан"}</span>
+          {!status.caReady ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("prepare")} type="button">Создать</button> : null}
           {status.caTrusted
-            ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">取消信任</button>
-            : <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust")} type="button"><ShieldCheck />信任</button>}
+            ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">Отозвать доверие</button>
+            : <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust")} type="button"><ShieldCheck />Доверять</button>}
         </div>
       </details>
     </div>

@@ -49,6 +49,11 @@ pub trait Host: Send + Sync {
     /// 证书在系统钥匙串 / 证书库里的名字，两个宿主各用各的，互不覆盖。
     fn ca_name(&self) -> &str;
 
+    /// Locale used when the host enables interface localization.
+    fn interface_locale(&self) -> &str {
+        "zh-Hans"
+    }
+
     fn load_config(&self) -> Result<ClaudeLocalSettings>;
     fn save_config(&self, config: &ClaudeLocalSettings) -> Result<()>;
 
